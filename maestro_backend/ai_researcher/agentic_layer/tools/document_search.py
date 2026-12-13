@@ -311,12 +311,15 @@ class DocumentSearchTool:
                     query_text=q,
                     n_results=n_results_per_query,
                     filter_metadata=filter_metadata,
-                    use_reranker=use_reranker, # Pass the flag from execute args
+                    use_reranker=False, # Rerank once, after aggregation (step 6), not once per sub-query
                     dense_weight=dense_weight,
                     sparse_weight=sparse_weight
                 ) for q in prepared_queries
             ]
             results_list = await asyncio.gather(*retrieval_tasks, return_exceptions=True)
+            if results_list and all(isinstance(r, Exception) for r in results_list):
+                # Every sub-query failed (e.g. database down): fail visibly, not as "no documents found"
+                raise results_list[0]
 
             # 5. Aggregate & De-duplicate
             aggregated_results: Dict[str, Dict[str, Any]] = {} # Use dict for easy deduplication by chunk_id
@@ -342,17 +345,13 @@ class DocumentSearchTool:
             initial_aggregated_list = list(aggregated_results.values())
             logger.info(f"Aggregated {len(initial_aggregated_list)} unique chunks from {len(prepared_queries)} queries.")
 
-            # 6. Final Reranking (Optional) - This logic remains for reranking *after* aggregation if needed by the caller.
-            # The change above enables reranking *within* the initial retriever.retrieve call if requested.
-            # We might want to disable this final reranking step if the initial retrieval already reranked?
-            # For now, let's keep it, but be aware it might rerank already reranked results.
-            # A better approach might be to only run this if the initial use_reranker was False.
+            # 6. Final Reranking (Optional) - the single rerank pass, over the aggregated chunks.
+            # Sub-queries are retrieved with use_reranker=False so results are not reranked twice.
             run_final_rerank = use_reranker # Use the original flag passed to the tool execute method
             if run_final_rerank and self.retriever.reranker and initial_aggregated_list:
                 logger.info(f"Applying final reranking (if enabled) to {len(initial_aggregated_list)} aggregated chunks using original query: '{query}'")
                 try:
                     # Rerank the aggregated list using the *original* query.
-                    # Note: If initial retrieval was already reranked, this reranks again.
                     # The reranker now returns a list of tuples (score, item)
                     reranked_tuples = await asyncio.to_thread(
                         self.retriever.reranker.rerank, query, initial_aggregated_list, top_n=n_results

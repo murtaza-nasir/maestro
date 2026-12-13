@@ -82,12 +82,12 @@ class TextReranker:
         """
         if not self.model:
             print("Warning: Reranker model not loaded. Returning original results order with default scores.")
-            return [(0.0, result) for result in results]
+            return [(0.0, result) for result in results[:top_n]]
         if not results:
             return []
         if not query:
              print("Warning: Empty query provided for reranking. Returning original results with default scores.")
-             return [(0.0, result) for result in results]
+             return [(0.0, result) for result in results[:top_n]]
 
         print(f"Reranking {len(results)} results for query: '{query}'...")
 
@@ -141,12 +141,12 @@ class TextReranker:
         except Exception as e:
              print(f"Error during reranking computation: {e}")
              # Fallback: return original results with default scores if reranking fails critically
-             return [(0.0, result) for result in results]
+             return [(0.0, result) for result in results[:top_n]]
 
         # Check if scores length matches results length
         if len(all_scores) != len(results):
              print(f"Warning: Mismatch between number of results ({len(results)}) and computed reranker scores ({len(all_scores)}). Returning original results with default scores.")
-             return [(0.0, result) for result in results]
+             return [(0.0, result) for result in results[:top_n]]
 
 
         # Create a list of (score, result) tuples

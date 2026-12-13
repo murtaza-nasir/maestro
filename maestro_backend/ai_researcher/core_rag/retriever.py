@@ -1,9 +1,12 @@
 import asyncio # <-- Import asyncio
+import logging
 from typing import List, Dict, Any, Optional
 
 from .embedder import TextEmbedder
 from .pgvector_store import PGVectorStore as VectorStore
 from .reranker import TextReranker # Optional reranker
+
+logger = logging.getLogger(__name__)
 
 class Retriever:
     """
@@ -86,33 +89,14 @@ class Retriever:
                 sparse_weight=sparse_weight
             )
         except Exception as e:
-            print(f"Error during vector store query thread execution: {e}")
-            initial_results = [] # Ensure it's an empty list on error
-        # Removed erroneous lines here
+            # A database failure is not "no results": let the caller see it instead of
+            # silently returning [] (or re-running the identical failing query).
+            logger.error(f"Vector store query failed: {e}", exc_info=True)
+            raise
 
         if not initial_results:
-            print("No results found in vector store. Attempting to refresh client and retry...")
-            
-            # Try retry once without refresh_client (method doesn't exist)
-            try:
-                initial_results = await asyncio.to_thread(
-                    self.vector_store.query,
-                    query_dense_embedding=query_dense,
-                    query_sparse_embedding_dict=query_sparse,
-                    n_results=initial_fetch_n,
-                    filter_metadata=filter_metadata,
-                    dense_weight=dense_weight,
-                    sparse_weight=sparse_weight
-                )
-                
-                if initial_results:
-                    print(f"After refresh: Retrieved {len(initial_results)} results from vector store.")
-                else:
-                    print("No results found in vector store even after refresh.")
-                    return []
-            except Exception as e:
-                print(f"Error during vector store retry after refresh: {e}")
-                return []
+            print("No results found in vector store.")
+            return []
 
         print(f"Retrieved {len(initial_results)} initial results from vector store.")
 
