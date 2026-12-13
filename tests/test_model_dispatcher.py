@@ -161,3 +161,20 @@ def test_client_cache_reuses_until_credentials_change(monkeypatch):
         assert c3 is not c1
         await asyncio.sleep(0)
     run(go())
+
+
+def test_empty_content_cut_off_by_reasoning_retries_with_room_to_think():
+    # Thinking models can spend a small budget entirely on reasoning: content "" + finish_reason=length
+    client = FakeClient([_resp("", finish_reason="length"), _resp("three questions")])
+    d = _dispatcher(client)
+    response, details = run(d.dispatch([{"role": "user", "content": "hi"}], max_tokens=150))
+    assert response.choices[0].message.content == "three questions"
+    assert client.calls[1]["max_tokens"] == md.THINKING_RETRY_MIN_TOKENS  # max(150*4, floor)
+
+
+def test_empty_content_with_stop_still_uses_plain_retry():
+    client = FakeClient([_resp("", finish_reason="stop"), _resp("ok")])
+    d = _dispatcher(client)
+    response, details = run(d.dispatch([{"role": "user", "content": "hi"}], max_tokens=150))
+    assert response.choices[0].message.content == "ok"
+    assert client.calls[1]["max_tokens"] == 150

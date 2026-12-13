@@ -33,6 +33,8 @@ PRICING_RETRY_COOLDOWN_SECONDS = 300.0
 REASONING_MIN_COMPLETION_TOKENS = 1024
 # Hard ceiling when we double the budget after a truncated JSON response
 TRUNCATION_RETRY_MAX_TOKENS = 32000
+# Floor for the retry budget when reasoning consumed the whole budget and left no content
+THINKING_RETRY_MIN_TOKENS = int(os.getenv("THINKING_RETRY_MIN_TOKENS", "2048"))
 
 _REASONING_MODEL_RE = re.compile(r"^(o\d+(?:$|[-.:])|gpt-?5)")
 
@@ -952,6 +954,24 @@ class ModelDispatcher:
                             continue
                         logger.error("JSON response was truncated by the token limit; returning failure instead of partial JSON.")
                         return None, model_call_details
+
+                    message = response.choices[0].message
+                    content_empty = not (isinstance(message.content, str) and message.content.strip())
+                    if content_empty and not message.tool_calls and attempt < self.max_retries - 1:
+                        # A thinking model (Qwen3/4, DeepSeek-R1, gpt-oss ...) can spend a small budget
+                        # entirely on reasoning and return no content. Retrying with the same budget
+                        # fails the same way, so give the retry room for reasoning plus the answer.
+                        budget_key = "max_completion_tokens" if "max_completion_tokens" in request_params else "max_tokens"
+                        current_budget = request_params.get(budget_key) or 0
+                        if current_budget:
+                            bigger_budget = min(max(current_budget * 4, THINKING_RETRY_MIN_TOKENS), TRUNCATION_RETRY_MAX_TOKENS)
+                            if bigger_budget > current_budget:
+                                self._emit_call_details(model_call_details, mission_id, effective_agent_mode,
+                                                        log_queue, update_callback, agent_logged=kwargs.get('agent_logged', False))
+                                logger.warning(f"Empty response cut off by the token limit (reasoning used the budget); "
+                                               f"retrying with {budget_key}={bigger_budget} (was {current_budget})")
+                                request_params[budget_key] = bigger_budget
+                                continue
 
                 # More robust check for valid response structure
                 if response and response.choices and response.choices[0].message: # Check message exists, content check below
