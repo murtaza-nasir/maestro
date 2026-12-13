@@ -646,7 +646,8 @@ Available Research Tools:
                     agent_mode="planning", # <-- Pass agent_mode
                     log_queue=log_queue, # Pass log_queue for UI updates
                     update_callback=update_callback, # Pass update_callback for UI updates
-                    log_llm_call=False # Disable duplicate LLM call logging since planning operations are logged by the research manager
+                    log_llm_call=False, # Disable duplicate LLM call logging since planning operations are logged by the research manager
+                    raise_on_format_error=True # let json_schema 400s reach the json_object fallback below
                     # max_tokens is now handled by ModelDispatcher based on agent_mode ('planning')
                     # Use the planning model specified during init or the default planning model
                 )

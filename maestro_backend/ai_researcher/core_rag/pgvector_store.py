@@ -96,6 +96,7 @@ class PGVectorStore:
                 batch_dense = dense_embeddings[batch_start:batch_end]
                 batch_sparse = sparse_embeddings[batch_start:batch_end]
                 
+                rows = []
                 for i, chunk in enumerate(batch_chunks):
                     chunk_index = batch_start + i
                     chunk_id = f"{doc_id}_{chunk_index}"
@@ -119,36 +120,31 @@ class PGVectorStore:
                     # Convert integer keys to strings and numpy float32 to Python float
                     sparse_json = {str(k): float(v) for k, v in sparse_dict.items()}
                     
-                    # Check if chunk already exists
-                    existing = db.query(DocumentChunk).filter_by(chunk_id=chunk_id).first()
-                    
-                    if existing:
-                        # Update existing chunk
-                        existing.chunk_text = chunk_text
-                        existing.dense_embedding = dense_embedding
-                        existing.sparse_embedding = sparse_json
-                        existing.chunk_metadata = chunk_metadata
-                        logger.debug(f"Updated existing chunk {chunk_id}")
-                    else:
-                        # Insert using raw SQL for pgvector support
-                        insert_query = text("""
-                            INSERT INTO document_chunks 
-                            (doc_id, chunk_id, chunk_index, chunk_text, dense_embedding, sparse_embedding, chunk_metadata)
-                            VALUES 
-                            (:doc_id, :chunk_id, :chunk_index, :chunk_text, CAST(:dense_embedding AS vector), CAST(:sparse_embedding AS jsonb), CAST(:chunk_metadata AS jsonb))
-                        """)
-                        
-                        db.execute(insert_query, {
-                            'doc_id': doc_id,
-                            'chunk_id': chunk_id,
-                            'chunk_index': chunk_index,
-                            'chunk_text': chunk_text,
-                            'dense_embedding': str(dense_embedding),  # Convert list to string for casting
-                            'sparse_embedding': json.dumps(sparse_json),
-                            'chunk_metadata': json.dumps(chunk_metadata)
-                        })
-                        
-                    chunks_added += 1
+                    rows.append({
+                        'doc_id': doc_id,
+                        'chunk_id': chunk_id,
+                        'chunk_index': chunk_index,
+                        'chunk_text': chunk_text,
+                        'dense_embedding': str(dense_embedding),  # Convert list to string for casting
+                        'sparse_embedding': json.dumps(sparse_json),
+                        'chunk_metadata': json.dumps(chunk_metadata)
+                    })
+                
+                # One round trip per batch: insert new chunks, update ones that already exist
+                # (raw SQL for pgvector support; chunk_id is UNIQUE)
+                upsert_query = text("""
+                    INSERT INTO document_chunks 
+                    (doc_id, chunk_id, chunk_index, chunk_text, dense_embedding, sparse_embedding, chunk_metadata)
+                    VALUES 
+                    (:doc_id, :chunk_id, :chunk_index, :chunk_text, CAST(:dense_embedding AS vector), CAST(:sparse_embedding AS jsonb), CAST(:chunk_metadata AS jsonb))
+                    ON CONFLICT (chunk_id) DO UPDATE SET
+                        chunk_text = EXCLUDED.chunk_text,
+                        dense_embedding = EXCLUDED.dense_embedding,
+                        sparse_embedding = EXCLUDED.sparse_embedding,
+                        chunk_metadata = EXCLUDED.chunk_metadata
+                """)
+                db.execute(upsert_query, rows)
+                chunks_added += len(rows)
                 
                 # Commit after each batch
                 db.commit()
@@ -206,13 +202,15 @@ class PGVectorStore:
             
             # Build filter conditions
             where_clauses = []
+            filter_params: Dict[str, Any] = {}  # bound parameters; never interpolate ids into SQL
             if filter_metadata:
                 if "doc_id" in filter_metadata:
                     if isinstance(filter_metadata["doc_id"], dict) and "$in" in filter_metadata["doc_id"]:
-                        doc_ids = filter_metadata["doc_id"]["$in"]
-                        where_clauses.append(f"doc_id = ANY(ARRAY{doc_ids}::uuid[])")
+                        filter_params["filter_doc_ids"] = [str(d) for d in filter_metadata["doc_id"]["$in"]]
+                        where_clauses.append("doc_id = ANY(CAST(:filter_doc_ids AS uuid[]))")
                     else:
-                        where_clauses.append(f"doc_id = '{filter_metadata['doc_id']}'")
+                        filter_params["filter_doc_id"] = str(filter_metadata["doc_id"])
+                        where_clauses.append("doc_id = CAST(:filter_doc_id AS uuid)")
             
             where_clause = " AND " + " AND ".join(where_clauses) if where_clauses else ""
             
@@ -251,7 +249,8 @@ class PGVectorStore:
                 'query_embedding': embedding_str,
                 'limit': n_results * 2,  # Get more for potential filtering
                 'n_results': n_results,
-                'dense_weight': dense_weight
+                'dense_weight': dense_weight,
+                **filter_params
             }).fetchall()
             
             # Format results
@@ -267,9 +266,15 @@ class PGVectorStore:
             
             # If sparse weight > 0, also compute sparse similarity and merge
             if sparse_weight > 0 and query_sparse_embedding_dict:
-                sparse_results = self._query_sparse(
-                    db, query_sparse_embedding_dict, n_results * 2, where_clause
-                )
+                try:
+                    sparse_results = self._query_sparse(
+                        db, query_sparse_embedding_dict, n_results * 2, where_clause, filter_params
+                    )
+                except Exception as sparse_err:
+                    # Keep the dense results, but make the degradation visible
+                    db.rollback()
+                    logger.error(f"Sparse search failed; returning dense-only results: {sparse_err}", exc_info=True)
+                    sparse_results = []
                 
                 # Merge results
                 merged = {}
@@ -296,8 +301,9 @@ class PGVectorStore:
             return formatted_results
             
         except Exception as e:
-            logger.error(f"Query failed: {e}")
-            return []
+            # Propagate: an empty list would be indistinguishable from "no matches"
+            logger.error(f"Vector store query failed: {e}", exc_info=True)
+            raise
         finally:
             db.close()
     
@@ -306,45 +312,64 @@ class PGVectorStore:
         db: Session,
         query_sparse_dict: Dict[int, float],
         n_results: int,
-        where_clause: str
+        where_clause: str,
+        filter_params: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
         """
-        Query sparse embeddings using cosine similarity.
-        This is computed in Python for now, but could be optimized with a PL/pgSQL function.
+        Score sparse (lexical) similarity in SQL and return the true top n_results.
+
+        sparse_embedding is JSONB ({token_id: weight}), so the dot product is computed with
+        jsonb_each_text joined against the query vector and normalised by the stored vector's
+        norm. The `?|` operator (GIN-indexed) restricts candidates to chunks that share at
+        least one token with the query, and ORDER BY ... LIMIT replaces the old unordered
+        `LIMIT n*3` sample that scored arbitrary rows.
+        The (constant) query norm is applied in Python so scores are true cosine similarities.
         """
-        # Get chunks with sparse embeddings
+        query_keys = [str(k) for k in query_sparse_dict.keys()]
+        query_norm = float(np.sqrt(sum(float(v) ** 2 for v in query_sparse_dict.values())))
+        if not query_keys or query_norm == 0:
+            return []
+
         query = text(f"""
-            SELECT 
-                chunk_id,
-                doc_id,
-                chunk_text,
-                chunk_metadata,
-                sparse_embedding
-            FROM document_chunks
-            WHERE sparse_embedding IS NOT NULL {where_clause}
+            SELECT
+                c.chunk_id,
+                c.doc_id,
+                c.chunk_text,
+                c.chunk_metadata,
+                s.dot / NULLIF(sqrt(n.norm_sq), 0) AS dot_over_norm
+            FROM document_chunks c
+            CROSS JOIN LATERAL (
+                SELECT COALESCE(SUM(CAST(q.value AS float8) * CAST(e.value AS float8)), 0) AS dot
+                FROM jsonb_each_text(c.sparse_embedding) e
+                JOIN jsonb_each_text(CAST(:query_sparse AS jsonb)) q ON q.key = e.key
+            ) s
+            CROSS JOIN LATERAL (
+                SELECT COALESCE(SUM(CAST(e.value AS float8) * CAST(e.value AS float8)), 0) AS norm_sq
+                FROM jsonb_each_text(c.sparse_embedding) e
+            ) n
+            WHERE c.sparse_embedding ?| CAST(:query_keys AS text[]) {where_clause}
+            ORDER BY dot_over_norm DESC NULLS LAST
             LIMIT :limit
         """)
-        
-        results = db.execute(query, {'limit': n_results * 3}).fetchall()
-        
-        # Compute similarity scores
-        scored_results = []
-        for row in results:
-            # Compute cosine similarity
-            sparse_embedding = row.sparse_embedding
-            similarity = self._compute_sparse_similarity(query_sparse_dict, sparse_embedding)
-            
-            scored_results.append({
+
+        params = {
+            'query_sparse': json.dumps({str(k): float(v) for k, v in query_sparse_dict.items()}),
+            'query_keys': query_keys,
+            'limit': n_results,
+        }
+        params.update(filter_params or {})
+        results = db.execute(query, params).fetchall()
+
+        return [
+            {
                 'id': row.chunk_id,
                 'doc_id': row.doc_id,
                 'text': row.chunk_text,
                 'metadata': row.chunk_metadata if row.chunk_metadata else {},
-                'score': similarity
-            })
-        
-        # Sort by score and return top n_results
-        scored_results.sort(key=lambda x: x['score'], reverse=True)
-        return scored_results[:n_results]
+                'score': float(row.dot_over_norm or 0.0) / query_norm,
+            }
+            for row in results
+        ]
     
     def _compute_sparse_similarity(
         self,

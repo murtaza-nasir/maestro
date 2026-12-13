@@ -76,6 +76,9 @@ class BaseAgent(ABC):
              print(f"{self.agent_name} Error: ModelDispatcher is not initialized.")
              return None, None
 
+        # Opt-in: let "response_format not supported" 400s propagate so the caller can fall
+        # back from json_schema to json_object. Default keeps the (None, None) contract.
+        raise_on_format_error = kwargs.pop('raise_on_format_error', False)
         messages = self._create_messages(user_prompt, history)
         try:
             # Determine the model to use: prioritize kwargs, then agent's default
@@ -304,6 +307,10 @@ class BaseAgent(ABC):
 
             return response, model_call_details # Return the tuple
         except Exception as e:
+            if raise_on_format_error and response_format:
+                from ai_researcher.agentic_layer.utils.json_format_helper import should_retry_with_json_object
+                if getattr(e, 'status_code', None) == 400 and should_retry_with_json_object(e):
+                    raise
             print(f"{self.agent_name} Error: Failed to get response from LLM via ModelDispatcher: {e}")
             # Consider logging the full traceback here
             # import traceback

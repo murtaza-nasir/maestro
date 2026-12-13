@@ -13,27 +13,115 @@ import hashlib
 import datetime
 import pathlib
 import json
+import re
 from ai_researcher import config # Import config to access cache settings
 from ai_researcher.core_rag.metadata_extractor import MetadataExtractor # Import the extractor
 from ai_researcher.dynamic_config import get_web_fetch_provider
+from ai_researcher.global_semaphore import ProcessWideSemaphore
+from utils.url_guard import safe_requests_get, UnsafeURLError, POLICY_PUBLIC
 
 logger = logging.getLogger(__name__)
 
-# Global semaphore to limit concurrent web fetches
-# This prevents blocking the thread pool when multiple fetches happen
-# Make it lazy to avoid event loop binding issues
+# Process-wide limit on concurrent web fetches. Missions run in separate threads/event loops,
+# so this must be a cross-loop semaphore for the limit to actually bind.
 _WEB_FETCH_SEMAPHORE = None
 _SEMAPHORE_LOCK = threading.Lock()
 
 def get_web_fetch_semaphore():
-    """Get or create the web fetch semaphore for the current event loop."""
+    """Get the process-wide web fetch semaphore (max WEB_FETCH_MAX_CONCURRENT, default 3)."""
     global _WEB_FETCH_SEMAPHORE
-    loop = asyncio.get_event_loop()
     with _SEMAPHORE_LOCK:
-        # Create a new semaphore for this event loop if needed
-        if _WEB_FETCH_SEMAPHORE is None or _WEB_FETCH_SEMAPHORE._loop != loop:
-            _WEB_FETCH_SEMAPHORE = asyncio.Semaphore(3)  # Allow max 3 concurrent fetches
+        if _WEB_FETCH_SEMAPHORE is None:
+            _WEB_FETCH_SEMAPHORE = ProcessWideSemaphore(int(os.getenv("WEB_FETCH_MAX_CONCURRENT", "3")))
         return _WEB_FETCH_SEMAPHORE
+
+# Download limits (override with environment variables)
+MAX_DOWNLOAD_BYTES = int(os.getenv("WEB_FETCH_MAX_BYTES", str(10 * 1024 * 1024)))  # 10 MB
+MAX_PDF_PAGES = int(os.getenv("WEB_FETCH_MAX_PDF_PAGES", "300"))
+
+_CHARSET_HEADER_RE = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
+_CHARSET_META_RE = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+
+
+class ContentTooLargeError(Exception):
+    """The response body exceeded WEB_FETCH_MAX_BYTES."""
+
+
+def decode_html_bytes(data: bytes, content_type: str = "") -> str:
+    """
+    Decodes a page the same way for live fetches and cache reads. requests guesses
+    ISO-8859-1 for text/* without a charset, which garbles UTF-8 pages, so: declared charset
+    (header, then <meta>), then UTF-8, then statistical detection, then latin-1.
+    """
+    candidates = []
+    m = _CHARSET_HEADER_RE.search(content_type or "")
+    if m:
+        candidates.append(m.group(1))
+    m = _CHARSET_META_RE.search(data[:4096])
+    if m:
+        candidates.append(m.group(1).decode("ascii", errors="ignore"))
+    candidates.append("utf-8")
+    for enc in candidates:
+        try:
+            return data.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    try:
+        from charset_normalizer import from_bytes
+        best = from_bytes(data).best()
+        if best is not None:
+            return str(best)
+    except Exception:
+        pass
+    return data.decode("latin-1", errors="replace")
+
+
+def extract_pdf_text(data: bytes, max_pages: int = MAX_PDF_PAGES) -> str:
+    """Extracts text from the first max_pages pages of a PDF (blocking; run in a thread)."""
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        total_pages = len(doc)
+        if total_pages > max_pages:
+            logger.warning(f"PDF has {total_pages} pages; extracting only the first {max_pages}")
+        parts = []
+        for page_num in range(min(total_pages, max_pages)):
+            parts.append(doc.load_page(page_num).get_text("text"))
+        return "\n".join(parts).strip()
+    finally:
+        doc.close()
+
+
+def parse_html_article(url: str, html: str):
+    """Parses HTML with newspaper3k (blocking; run in a thread). Returns (text, title)."""
+    article = Article(url)
+    article.set_html(html)
+    article.parse()
+    return article.text, article.title
+
+
+def download_limited(session, url: str, max_bytes: int = MAX_DOWNLOAD_BYTES, timeout: int = 30):
+    """
+    Blocking download that refuses unsafe URLs/redirects (SSRF) and stops at max_bytes.
+    Returns (body_bytes, content_type). Raises UnsafeURLError, ContentTooLargeError,
+    or requests exceptions (HTTPError for 4xx/5xx).
+    """
+    response = safe_requests_get(session, url, POLICY_PUBLIC, timeout=timeout, stream=True)
+    try:
+        response.raise_for_status()
+        declared = response.headers.get("Content-Length", "")
+        if declared.isdigit() and int(declared) > max_bytes:
+            raise ContentTooLargeError(f"Content-Length {declared} exceeds limit of {max_bytes} bytes")
+        chunks = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ContentTooLargeError(f"Response exceeded limit of {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks), response.headers.get("Content-Type", "").lower()
+    finally:
+        response.close()
+
 
 # Define cache directory relative to this file or project root
 # Assuming the script runs from the project root where ai_researcher dir exists
@@ -161,13 +249,7 @@ class WebPageFetcherTool:
                     if is_pdf:
                         logger.info(f"Processing cached PDF content for URL: {url}")
                         try:
-                            doc = fitz.open(stream=cached_content_bytes, filetype="pdf")
-                            extracted_pdf_text = ""
-                            for page_num in range(len(doc)):
-                                page = doc.load_page(page_num)
-                                extracted_pdf_text += page.get_text("text") + "\n"
-                            doc.close()
-                            extracted_text = extracted_pdf_text.strip()
+                            extracted_text = await asyncio.to_thread(extract_pdf_text, cached_content_bytes)
                             if not extracted_text:
                                 logger.warning(f"PyMuPDF extracted no text from cached PDF: {url}")
                                 # Fall through to re-fetch if cached extraction failed
@@ -183,15 +265,12 @@ class WebPageFetcherTool:
                     else: # Process as HTML
                         logger.info(f"Processing cached HTML content for URL: {url}")
                         try:
-                            # Decode bytes using UTF-8 (common default, newspaper might handle others)
-                            cached_html = cached_content_bytes.decode('utf-8', errors='replace')
-                            article = Article(url)
-                            article.set_html(cached_html)
-                            article.parse()
-                            extracted_text = article.text
+                            # Same decoding as the live fetch (charset header/meta/UTF-8/detection)
+                            cached_html = decode_html_bytes(cached_content_bytes, content_type)
+                            extracted_text, article_title = await asyncio.to_thread(parse_html_article, url, cached_html)
                             # Use title from metadata, but newspaper might find a better one if metadata was just URL
                             if not extracted_title or extracted_title == url:
-                                extracted_title = article.title if article.title else url
+                                extracted_title = article_title if article_title else url
 
                             if not extracted_text:
                                 logger.warning(f"Newspaper3k could not extract main text from cached HTML: {url}. Title: '{extracted_title}'")
@@ -253,120 +332,47 @@ class WebPageFetcherTool:
             }
             session.headers.update(headers)
 
-            # Download the content with a timeout, using the session headers
-            # Use semaphore and run_in_executor to prevent blocking
+            # Download with the semaphore held; blocking I/O runs in a worker thread.
+            # safe_requests_get refuses private/internal targets (including via redirects).
             async with get_web_fetch_semaphore():
                 logger.debug(f"Acquired semaphore for native fetch of {url}")
-                loop = asyncio.get_event_loop()
-                # Run the blocking request in a thread pool to avoid blocking the event loop
-                response = await loop.run_in_executor(
-                    None,  # Use default executor
-                    lambda: session.get(url, timeout=30)  # Increased timeout slightly for potential larger files
-                )
-                response.raise_for_status() # Raise HTTPError for bad responses (4xx or 5xx)
+                try:
+                    downloaded_content_bytes, content_type = await asyncio.to_thread(download_limited, session, url)
+                except UnsafeURLError as blocked:
+                    logger.warning(f"Blocked fetch of {url}: {blocked}")
+                    return {"error": f"URL blocked by outbound safety policy: {blocked}", "error_type": "blocked_url", "url": url}
+                except ContentTooLargeError as too_large:
+                    logger.warning(f"Skipping {url}: {too_large}")
+                    return {"error": f"Content too large to fetch: {too_large}", "error_type": "too_large", "url": url}
                 logger.debug(f"Released semaphore for native fetch of {url}")
 
-            # --- Content successfully downloaded, save to cache before processing ---
-            downloaded_content_bytes = response.content
-            content_type = response.headers.get('Content-Type', '').lower()
             is_pdf = 'application/pdf' in content_type or url.lower().endswith('.pdf')
-            # Attempt to get a title early for metadata, default to URL
             preliminary_title = url
-            if not is_pdf:
-                try:
-                    temp_article = Article(url)
-                    temp_article.set_html(response.text) # Use decoded text for temp parse
-                    temp_article.parse()
-                    if temp_article.title:
-                        preliminary_title = temp_article.title
-                except Exception:
-                    logger.debug(f"Preliminary title extraction failed for {url}, using URL.")
 
-
-            try:
-                # Save content
-                with open(cache_content_path, 'wb') as f_content:
-                    f_content.write(downloaded_content_bytes)
-                # Save metadata
-                metadata = {
-                    'url': url,
-                    'content_type': content_type,
-                    'title': preliminary_title, # Store preliminary title
-                    'fetch_time_utc': datetime.datetime.now(datetime.timezone.utc).isoformat()
-                }
-                with open(cache_meta_path, 'w', encoding='utf-8') as f_meta:
-                    # --- Metadata Extraction (Live Fetch) ---
-                    extracted_metadata = None # Reset for live fetch
-                    if extracted_text and self.metadata_extractor:
-                        logger.info(f"Attempting metadata extraction for URL: {url}")
-                        try:
-                            # Use the first part of the text for extraction
-                            text_sample = extracted_text[:self.metadata_extractor.max_text_sample]
-                            extracted_metadata = self.metadata_extractor.extract(text_sample)
-                            if extracted_metadata:
-                                logger.info(f"Successfully extracted metadata for URL: {url}")
-                                # Ensure the original URL is part of the metadata for linking
-                                extracted_metadata['url'] = url
-                                # Update title if metadata extractor found a better one
-                                if extracted_metadata.get('title'):
-                                     extracted_title = extracted_metadata['title']
-                                     metadata['title'] = extracted_title # Update title in cache metadata too
-                            else:
-                                logger.warning(f"Metadata extraction returned None for URL: {url}")
-                        except Exception as meta_err:
-                            logger.error(f"Error during metadata extraction for {url}: {meta_err}", exc_info=True)
-                    else:
-                        logger.warning(f"Skipping metadata extraction for {url} (no text or extractor unavailable).")
-
-                    # Add extracted metadata (or None) to the cache metadata dictionary
-                    metadata['extracted_metadata'] = extracted_metadata
-
-                    # Save metadata (now including extracted_metadata)
-                    json.dump(metadata, f_meta, indent=4)
-
-                logger.info(f"Saved content and metadata (including extracted) to cache for URL: {url} (Key: {cache_key})")
-            except Exception as cache_write_err:
-                logger.error(f"Failed to write to cache for URL {url} (Key: {cache_key}): {cache_write_err}", exc_info=True)
-                # If caching fails, proceed without it, but log the error. Don't delete files yet.
-
-
-            # --- Now process the *downloaded* content ---
+            # --- Extract text first; only cache content that actually yielded text ---
             if is_pdf:
                 logger.info(f"Processing downloaded PDF content for URL: {url}.")
                 try:
-                    # Use the bytes already read
-                    doc = fitz.open(stream=downloaded_content_bytes, filetype="pdf")
-                    extracted_pdf_text = ""
-                    for page_num in range(len(doc)):
-                        page = doc.load_page(page_num)
-                        extracted_pdf_text += page.get_text("text") + "\n" # Add newline between pages
-                    doc.close()
-
-                    if not extracted_pdf_text.strip():
-                         logger.warning(f"PyMuPDF extracted no text from PDF: {url}")
-                         return {"error": f"Successfully downloaded PDF, but no text could be extracted: {url}"}
-
-                    # Use the title saved in metadata (which defaults to URL if needed)
-                    extracted_title = preliminary_title
-                    extracted_text = extracted_pdf_text.strip()
-                    logger.info(f"Successfully extracted ~{len(extracted_text)} characters of text from PDF: {url}")
-
+                    extracted_text = await asyncio.to_thread(extract_pdf_text, downloaded_content_bytes)
                 except Exception as pdf_err:
                     error_msg = f"Error processing PDF content from {url}: {pdf_err}"
                     logger.error(error_msg, exc_info=True)
                     return {"error": error_msg}
+
+                if not extracted_text:
+                    logger.warning(f"PyMuPDF extracted no text from PDF: {url}")
+                    return {"error": f"Successfully downloaded PDF, but no text could be extracted: {url}"}
+
+                extracted_title = preliminary_title
+                logger.info(f"Successfully extracted ~{len(extracted_text)} characters of text from PDF: {url}")
             else:
                 # --- Process as HTML using newspaper3k ---
                 logger.info(f"Processing downloaded non-PDF content for URL: {url} with newspaper3k.")
                 try:
-                    article = Article(url)
-                    # Use response.text (already decoded by requests) from the live response
-                    article.set_html(response.text)
-                    article.parse()
-
-                    extracted_text = article.text
-                    # Use newspaper's title if better than preliminary, else keep preliminary
-                    extracted_title = article.title if article.title else preliminary_title
+                    html_text = decode_html_bytes(downloaded_content_bytes, content_type)
+                    extracted_text, article_title = await asyncio.to_thread(parse_html_article, url, html_text)
+                    preliminary_title = article_title if article_title else url
+                    extracted_title = preliminary_title
 
                     if not extracted_text:
                         logger.warning(f"Newspaper3k could not extract main text from HTML: {url}. Title found: '{extracted_title}'")
@@ -380,8 +386,45 @@ class WebPageFetcherTool:
                     return {"error": error_msg}
                 # --- End HTML processing ---
 
-            # --- Metadata Extraction (Live Fetch - Placed after text extraction) ---
-            # This block is moved up slightly to be before the cache write
+            # --- Metadata Extraction (needs the extracted text) ---
+            extracted_metadata = None
+            if extracted_text and self.metadata_extractor:
+                logger.info(f"Attempting metadata extraction for URL: {url}")
+                try:
+                    # Use the first part of the text for extraction (blocking LLM call -> thread)
+                    text_sample = extracted_text[:self.metadata_extractor.max_text_sample]
+                    extracted_metadata = await asyncio.to_thread(self.metadata_extractor.extract, text_sample)
+                    if extracted_metadata:
+                        logger.info(f"Successfully extracted metadata for URL: {url}")
+                        # Ensure the original URL is part of the metadata for linking
+                        extracted_metadata['url'] = url
+                        # Update title if metadata extractor found a better one
+                        if extracted_metadata.get('title'):
+                            extracted_title = extracted_metadata['title']
+                    else:
+                        logger.warning(f"Metadata extraction returned None for URL: {url}")
+                except Exception as meta_err:
+                    logger.error(f"Error during metadata extraction for {url}: {meta_err}", exc_info=True)
+            else:
+                logger.warning(f"Skipping metadata extraction for {url} (no text or extractor unavailable).")
+
+            # --- Write cache only now that the content is validated and metadata is known ---
+            try:
+                with open(cache_content_path, 'wb') as f_content:
+                    f_content.write(downloaded_content_bytes)
+                metadata = {
+                    'url': url,
+                    'content_type': content_type,
+                    'title': extracted_title,
+                    'fetch_time_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    'extracted_metadata': extracted_metadata,
+                }
+                with open(cache_meta_path, 'w', encoding='utf-8') as f_meta:
+                    json.dump(metadata, f_meta, indent=4)
+                logger.info(f"Saved content and metadata (including extracted) to cache for URL: {url} (Key: {cache_key})")
+            except Exception as cache_write_err:
+                logger.error(f"Failed to write to cache for URL {url} (Key: {cache_key}): {cache_write_err}", exc_info=True)
+                # If caching fails, proceed without it, but log the error.
 
             # --- Send Feedback: Fetch Complete (Common for both PDF and HTML) ---
             if extracted_text is None: extracted_text = ""

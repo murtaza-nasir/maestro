@@ -6,46 +6,70 @@ This ensures we don't overwhelm the VLLM server regardless of how many users/cha
 import asyncio
 import os
 import logging
-from weakref import WeakKeyDictionary
+import threading
 
 logger = logging.getLogger(__name__)
 
-# Store semaphores per event loop to avoid "bound to different event loop" errors
-# Using WeakKeyDictionary so semaphores are cleaned up when event loops are destroyed
-_semaphores_by_loop = WeakKeyDictionary()
 
-def get_global_llm_semaphore(max_concurrent: int = None) -> asyncio.Semaphore:
+class ProcessWideSemaphore:
     """
-    Get or create the global LLM semaphore for the current event loop.
+    A concurrency limit that binds across threads AND event loops.
+
+    Every mission runs in its own thread with its own event loop, and asyncio.Semaphore is
+    bound to a single loop, so per-loop semaphores never limit anything globally. This wraps a
+    threading.BoundedSemaphore and waits for it without blocking the loop or occupying an
+    executor thread (non-blocking acquire + short async sleeps), so cancellation can't leak a
+    permit. Usable as `async with sem:`.
+    """
+
+    def __init__(self, limit: int):
+        self.limit = max(1, int(limit))
+        self._sem = threading.BoundedSemaphore(self.limit)
+
+    async def acquire(self) -> bool:
+        delay = 0.005
+        while not self._sem.acquire(blocking=False):
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.1)
+        return True
+
+    def release(self) -> None:
+        self._sem.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.release()
+
+
+_llm_semaphore = None
+_llm_semaphore_lock = threading.Lock()
+
+def get_global_llm_semaphore(max_concurrent: int = None) -> ProcessWideSemaphore:
+    """
+    Get or create the process-wide LLM semaphore (shared by all threads and event loops).
     
     Args:
-        max_concurrent: Maximum concurrent requests. If not provided, uses env var or default.
+        max_concurrent: Maximum concurrent requests, used only when the semaphore is first
+            created. If not provided, uses env var or default.
     
     Returns:
-        The global semaphore instance for the current event loop
+        The global semaphore instance
     """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        # No running loop, create a new semaphore without binding to any loop
-        # This will bind to the loop when first used
-        if max_concurrent is None:
-            max_concurrent = int(os.getenv("GLOBAL_MAX_CONCURRENT_LLM_REQUESTS", "200"))
-        return asyncio.Semaphore(max_concurrent)
-    
-    # Check if we already have a semaphore for this loop
-    if loop not in _semaphores_by_loop:
-        # If max_concurrent not provided, get from environment or use default
-        if max_concurrent is None:
-            max_concurrent = int(os.getenv("GLOBAL_MAX_CONCURRENT_LLM_REQUESTS", "200"))  # Higher default to prevent bottlenecks
-        
-        _semaphores_by_loop[loop] = asyncio.Semaphore(max_concurrent)
-        logger.info(f"Created global LLM semaphore for loop {id(loop)} with limit: {max_concurrent}")
-    
-    return _semaphores_by_loop[loop]
+    global _llm_semaphore
+    with _llm_semaphore_lock:
+        if _llm_semaphore is None:
+            if max_concurrent is None:
+                max_concurrent = int(os.getenv("GLOBAL_MAX_CONCURRENT_LLM_REQUESTS", "200"))  # Higher default to prevent bottlenecks
+            _llm_semaphore = ProcessWideSemaphore(max_concurrent)
+            logger.info(f"Created process-wide LLM semaphore with limit: {_llm_semaphore.limit}")
+        return _llm_semaphore
 
 def reset_global_semaphore():
-    """Reset all global semaphores (mainly for testing)."""
-    global _semaphores_by_loop
-    _semaphores_by_loop.clear()
-    logger.info("Reset all global LLM semaphores")
+    """Reset the global semaphore (mainly for testing)."""
+    global _llm_semaphore
+    with _llm_semaphore_lock:
+        _llm_semaphore = None
+    logger.info("Reset global LLM semaphore")

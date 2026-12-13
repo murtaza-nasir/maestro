@@ -4,6 +4,7 @@ import logging
 from typing import Dict, Any, Optional, List
 
 from ai_researcher.agentic_layer.model_dispatcher import ModelDispatcher
+from ai_researcher.agentic_layer.utils.prompt_safety import wrap_untrusted
 from ai_researcher import config
 
 logger = logging.getLogger(__name__)
@@ -1457,7 +1458,7 @@ class SimplifiedWritingAgent:
                                             search_results += f"**Result {i}: {title}** [FULL CONTENT]\n"
                                             search_results += f"Source: {url}\n"
                                             search_results += f"**Citation ID: [{ref_id}]** - Use this ID when citing information from this source\n"
-                                            search_results += f"Content: {content_text}\n\n"
+                                            search_results += f"Content: {wrap_untrusted(content_text, 'web page')}\n\n"
                                             
                                             search_sources.append({
                                                 "type": "web",
@@ -1472,7 +1473,7 @@ class SimplifiedWritingAgent:
                                             search_results += f"**Result {i}: {title}**\n"
                                             search_results += f"Source: {url}\n"
                                             search_results += f"**Citation ID: [{ref_id}]** - Use this ID when citing information from this source\n"
-                                            search_results += f"Content: {snippet}\n\n"
+                                            search_results += f"Content: {wrap_untrusted(snippet, 'search snippet')}\n\n"
                                             
                                             search_sources.append({
                                                 "type": "web",

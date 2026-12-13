@@ -24,6 +24,14 @@ class QueryStrategist:
         
         logger.info(f"QueryStrategist initialized using strategy model: {self.strategy_model}")
 
+    def _current_strategy_model(self) -> str:
+        """Resolve the model per call so settings changes apply to a long-lived instance."""
+        try:
+            return get_model_name(self.strategy_model_type)
+        except Exception as e:
+            logger.warning(f"Could not re-resolve strategy model ({e}); using {self.strategy_model}")
+            return self.strategy_model
+
     async def _call_strategy_llm(self, prompt: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """Helper to call the LLM asynchronously for strategy determination."""
         messages = [{"role": "user", "content": prompt}]
@@ -31,9 +39,9 @@ class QueryStrategist:
             # Use a low temperature for consistent strategy selection
             response, model_call_details = await self.model_dispatcher.dispatch(
                 messages=messages,
-                model=self.strategy_model,
-                # max_tokens=50, # Removed: dispatch doesn't accept this
-                agent_mode="query_strategy" # Use specific agent mode settings
+                model=self._current_strategy_model(),
+                agent_mode="query_strategy", # Use specific agent mode settings
+                mission_id=self.mission_id # So the cost of this call is attributed to the mission
             )
             if response and response.choices and response.choices[0].message.content:
                 return response.choices[0].message.content.strip(), model_call_details

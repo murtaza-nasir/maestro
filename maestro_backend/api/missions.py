@@ -311,6 +311,9 @@ async def initialize_ai_components():
         # Initialize core components
         context_manager = AsyncContextManager()
         await context_manager.async_init()  # Initialize async
+        # Let dynamic_config read per-mission settings from this instance
+        from ai_researcher.dynamic_config import register_context_manager
+        register_context_manager(context_manager)
         # Initialize ModelDispatcher with empty user settings for global instance
         # Individual missions will create their own dispatchers with user-specific settings
         model_dispatcher = ModelDispatcher({})
@@ -3146,8 +3149,8 @@ async def create_document_group_from_mission(
                     "document_count": len(existing_group.documents)
                 }
         
-        # Get mission context to extract notes
-        context_manager = AsyncContextManager()
+        # Get mission context to extract notes (from the app-wide context manager; a fresh
+        # AsyncContextManager() here would be a second, unsynchronised copy of mission state)
         mission_context = context_manager.get_mission_context(mission_id)
         
         if not mission_context:

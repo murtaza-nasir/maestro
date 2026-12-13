@@ -3,15 +3,18 @@ import logging
 import queue
 import aiohttp
 import asyncio
+import random
 import threading
 import time
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional, Callable
 from datetime import datetime
+from ai_researcher.global_semaphore import ProcessWideSemaphore
 
 # Import dynamic config to access user-specific provider settings
 from ai_researcher.dynamic_config import (
-    get_web_search_provider, get_tavily_api_key, get_linkup_api_key, get_searxng_base_url, get_searxng_categories,
+    get_web_search_provider, get_tavily_api_key, get_linkup_api_key, get_searxng_base_url, get_searxng_categories, get_searxng_engines,
+    get_setting_with_fallback,
     get_jina_api_key, get_search_depth,
     get_jina_read_full_content, get_jina_fetch_favicons, get_jina_bypass_cache
 )
@@ -53,12 +56,80 @@ class WebSearchInput(BaseModel):
     exclude_domains: Optional[List[str]] = Field(None, description="List of domains to specifically exclude")
     depth: Optional[str] = Field(None, description="Search depth: 'standard' or 'advanced' (affects API costs)")
 
+# Provider call retry policy: transient failures (rate limits, 5xx, network) are retried
+SEARCH_MAX_ATTEMPTS = 3
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+_AUTH_STATUS = {401, 403}
+_QUOTA_STATUS = {402, 429}
+
+
+def _status_code_of(exc: BaseException) -> Optional[int]:
+    """HTTP status carried by a provider/client exception (aiohttp, requests, httpx, SDKs)."""
+    for attr in ("status", "status_code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    response = getattr(exc, "response", None)
+    if response is not None:
+        for attr in ("status_code", "status"):
+            value = getattr(response, attr, None)
+            if isinstance(value, int):
+                return value
+    return None
+
+
+def _retry_after_of(exc: BaseException) -> Optional[float]:
+    headers = getattr(exc, "headers", None) or getattr(getattr(exc, "response", None), "headers", None)
+    try:
+        raw = headers.get("Retry-After") if headers else None
+        return min(float(raw), 30.0) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    if isinstance(exc, (aiohttp.ClientConnectionError, asyncio.TimeoutError, ConnectionError, TimeoutError)):
+        return True
+    return type(exc).__name__ in {"ConnectionError", "Timeout", "ConnectTimeout", "ReadTimeout", "ConnectError", "TimeoutException"}
+
+
+def classify_search_error(exc: BaseException) -> str:
+    """Returns 'auth', 'quota', 'network' or 'other' from the status code / exception type
+    (not from substrings of the message, which matched e.g. any "limit" or "401" anywhere)."""
+    status = _status_code_of(exc)
+    name = type(exc).__name__
+    if status in _AUTH_STATUS or name in {"InvalidAPIKeyError", "ForbiddenError", "AuthenticationError"}:
+        return "auth"
+    if status in _QUOTA_STATUS or name in {"UsageLimitExceededError", "RateLimitError"}:
+        return "quota"
+    if _is_network_error(exc):
+        return "network"
+    return "other"
+
+
+async def call_with_retries(make_call: Callable, max_attempts: int = SEARCH_MAX_ATTEMPTS):
+    """Awaits make_call(), retrying 429/5xx and network errors with backoff + jitter (honors Retry-After)."""
+    for attempt in range(max_attempts):
+        try:
+            return await make_call()
+        except Exception as e:
+            status = _status_code_of(e)
+            retryable = (status in _RETRYABLE_STATUS) if status is not None else _is_network_error(e)
+            if not retryable or attempt == max_attempts - 1:
+                raise
+            delay = _retry_after_of(e)
+            if delay is None:
+                delay = (2 ** attempt) + random.uniform(0, 0.5)
+            logger.warning(f"Search request failed ({type(e).__name__}, status={status}); retrying in {delay:.1f}s (attempt {attempt + 1}/{max_attempts})")
+            await asyncio.sleep(delay)
+
+
 class WebSearchTool:
     """
     Tool for performing web searches using the configured provider (Tavily or LinkUp).
     """
-    # Class-level semaphore for rate limiting (max 2 concurrent requests)
-    # Make it lazy to avoid event loop binding issues
+    # Process-wide semaphore for rate limiting (max 2 concurrent requests by default).
+    # Must be cross-loop: each mission runs in its own thread and event loop.
     _rate_limit_semaphore = None
     _semaphore_lock = threading.Lock()
     # Add delay between requests to avoid rate limits
@@ -67,12 +138,10 @@ class WebSearchTool:
     
     @classmethod
     def _get_semaphore(cls):
-        """Get or create the rate limit semaphore for the current event loop."""
-        loop = asyncio.get_event_loop()
+        """Get the process-wide rate limit semaphore (WEB_SEARCH_MAX_CONCURRENT, default 2)."""
         with cls._semaphore_lock:
-            # Create a new semaphore for this event loop if needed
-            if cls._rate_limit_semaphore is None or cls._rate_limit_semaphore._loop != loop:
-                cls._rate_limit_semaphore = asyncio.Semaphore(2)
+            if cls._rate_limit_semaphore is None:
+                cls._rate_limit_semaphore = ProcessWideSemaphore(int(os.getenv("WEB_SEARCH_MAX_CONCURRENT", "2")))
             return cls._rate_limit_semaphore
     
     def __init__(self, controller=None):
@@ -248,9 +317,11 @@ class WebSearchTool:
         formatted_results = []
         error_msg = None
 
-        # Only add academic suffix if it's not already in the query
+        # Biasing every query toward "academic paper" skews general/news searches, so it is
+        # opt-in (web_search_academic_suffix setting or WEB_SEARCH_ACADEMIC_SUFFIX=true)
         search_query = query
-        if "academic" not in query.lower() and "paper" not in query.lower():
+        if (get_setting_with_fallback("web_search_academic_suffix", False, bool, mission_id)
+                and "academic" not in query.lower() and "paper" not in query.lower()):
             search_query = query + " academic paper"
 
         try:
@@ -278,7 +349,7 @@ class WebSearchTool:
                     search_params["exclude_domains"] = exclude_domains
                 
                 # Tavily client's search method (run in thread to avoid blocking)
-                response = await asyncio.to_thread(self.client.search, **search_params)
+                response = await call_with_retries(lambda: asyncio.to_thread(self.client.search, **search_params))
                 search_results = response.get('results', [])
                 for result in search_results:
                     formatted_results.append({
@@ -321,7 +392,7 @@ class WebSearchTool:
                     search_params["exclude_domains"] = exclude_domains
                 
                 # Linkup client's search method (run in thread to avoid blocking)
-                response = await asyncio.to_thread(self.client.search, **search_params)
+                response = await call_with_retries(lambda: asyncio.to_thread(self.client.search, **search_params))
 
                 # Adapt parsing based on actual Linkup response structure
                 if LinkupSearchResults and isinstance(response, LinkupSearchResults): # Check for the specific type
@@ -353,15 +424,17 @@ class WebSearchTool:
                 params = {
                     'q': search_query,
                     'format': 'json',
-                    'engines': 'google,bing,duckduckgo',  # Use multiple engines for better results
+                    'engines': get_searxng_engines(mission_id),  # Default: google,bing,duckduckgo
                     'categories': categories,
                     'safesearch': '1'
                 }
                 
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(search_url, params=params, timeout=aiohttp.ClientTimeout(total=30)) as response:
-                        response.raise_for_status()
-                        search_data = await response.json()
+                async def _searxng_request():
+                    async with aiohttp.ClientSession() as session:
+                        async with session.get(search_url, params=params, timeout=aiohttp.ClientTimeout(total=30)) as response:
+                            response.raise_for_status()
+                            return await response.json()
+                search_data = await call_with_retries(_searxng_request)
                 search_results = search_data.get('results', [])
                 
                 # Limit results and format them
@@ -420,11 +493,13 @@ class WebSearchTool:
                         params["q"] = f"{params['q']} -site:{domain}"
                 
                 # Make the request
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(search_url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
-                        response.raise_for_status()
-                        # Parse Jina response
-                        search_results = await response.json()
+                async def _jina_request():
+                    async with aiohttp.ClientSession() as session:
+                        async with session.get(search_url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
+                            response.raise_for_status()
+                            # Parse Jina response
+                            return await response.json()
+                search_results = await call_with_retries(_jina_request)
                 
                 # Jina returns a dict with 'code', 'status', 'data', 'meta' fields
                 if isinstance(search_results, dict):
@@ -488,12 +563,13 @@ class WebSearchTool:
             # Handle specific authentication errors more gracefully
             user_friendly_error = None
             
-            # Check for authentication/authorization errors
-            if "authentication" in str(e).lower() or "authorization" in str(e).lower() or "403" in str(e) or "401" in str(e):
+            # Classify by status code / exception type, not by words appearing in the message
+            error_kind = classify_search_error(e)
+            if error_kind == "auth":
                 user_friendly_error = f"Web search failed due to invalid {self.provider.capitalize()} API key. Please check your API key in Settings > Search and ensure it's valid and has sufficient credits."
-            elif "quota" in str(e).lower() or "limit" in str(e).lower():
+            elif error_kind == "quota":
                 user_friendly_error = f"Web search quota exceeded for {self.provider.capitalize()}. Please check your account limits or try again later."
-            elif "network" in str(e).lower() or "connection" in str(e).lower():
+            elif error_kind == "network":
                 user_friendly_error = f"Web search temporarily unavailable due to network issues. Please try again in a moment."
             else:
                 user_friendly_error = f"Web search temporarily unavailable. Please try again or check your {self.provider.capitalize()} API key configuration in Settings."

@@ -40,6 +40,9 @@ METADATA_EXAMPLE = {
     "keywords": ["attention mechanism", "transformer", "sequence transduction", "natural language processing"]
 }
 
+# Used only when no fast model is configured anywhere
+FALLBACK_MODEL = "openai/gpt-4o-mini"
+
 class MetadataExtractor:
     """
     Extracts structured metadata from document text using an LLM.
@@ -48,13 +51,13 @@ class MetadataExtractor:
         self,
         api_key: Optional[str] = None,
         base_url: str = "https://openrouter.ai/api/v1/",
-        model: str = "openai/gpt-4o-mini", # Or another suitable model
+        model: Optional[str] = None, # None = the configured "fast" model, resolved at call time
         max_text_sample: int = 4000 # Characters to send to LLM
     ):
         load_dotenv() # Load .env file if present
         self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
         self.base_url = base_url
-        self.model = model
+        self._model = model
         self.max_text_sample = max_text_sample
 
         if not self.api_key:
@@ -69,6 +72,22 @@ class MetadataExtractor:
             except Exception as e:
                 logger.error(f"Error initializing OpenAI client: {e}")
                 self.client = None
+
+    @property
+    def model(self) -> str:
+        """The explicit model if one was given, else the currently configured fast model."""
+        if self._model:
+            return self._model
+        try:
+            from ai_researcher.dynamic_config import get_model_name
+            return get_model_name("fast")
+        except Exception as e:
+            logger.warning(f"No fast model configured for metadata extraction ({e}); using {FALLBACK_MODEL}")
+            return FALLBACK_MODEL
+
+    @model.setter
+    def model(self, value: Optional[str]) -> None:
+        self._model = value
 
     @classmethod
     def from_user_settings(cls, user_settings: Dict[str, Any], max_text_sample: int = 4000) -> 'MetadataExtractor':
@@ -91,7 +110,7 @@ class MetadataExtractor:
         # Extract configuration from the fast model
         api_key = fast_model_config.get('api_key')
         base_url = fast_model_config.get('base_url')
-        model = fast_model_config.get('model_name', 'openai/gpt-4o-mini')
+        model = fast_model_config.get('model_name')
         
         # If base_url is None/empty, get it from the provider this model uses
         if not base_url:
@@ -105,7 +124,7 @@ class MetadataExtractor:
             logger.warning("No fast model configuration found in user settings, falling back to environment variables")
             api_key = None  # Will be loaded from environment in __init__
             base_url = "https://openrouter.ai/api/v1/"
-            model = "openai/gpt-4o-mini"
+            model = None  # resolved lazily from the configured fast model
         else:
             logger.info(f"Using user's fast model for metadata extraction: {model} at {base_url}")
         

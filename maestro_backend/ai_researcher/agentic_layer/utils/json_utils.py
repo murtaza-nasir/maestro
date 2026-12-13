@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
 
+_JSON_START_RE = re.compile(r'[{\[]')
+# Upper bound on how many '{' / '[' positions are tried when hunting for JSON in free text
+_MAX_JSON_START_CANDIDATES = 50
+
 def parse_json_string_recursively(data: Any) -> Any:
     """
     Recursively parse any string that looks like a JSON object into an actual object.
@@ -92,24 +96,36 @@ def extract_json_from_thinking_model_response(raw_response: str) -> str:
     
     content = raw_response.strip()
     
-    # Look for JSON objects or arrays
-    # Try to find the first occurrence of { or [ that starts a valid JSON structure
+    # Scan candidate start positions ('{' or '[') left to right and let the JSON decoder find
+    # where each valid value ends. This is O(n) per candidate (the old approach re-parsed
+    # every shorter slice), and it keeps a top-level array of objects intact instead of
+    # collapsing to its first object because '{' was tried before '['.
     json_start_chars = ['{', '[']
-    
-    for start_char in json_start_chars:
-        start_idx = content.find(start_char)
-        if start_idx == -1:
+    decoder = json.JSONDecoder()
+    fallback_candidate = None
+    pos = 0
+    attempts = 0
+    while attempts < _MAX_JSON_START_CANDIDATES:
+        match = _JSON_START_RE.search(content, pos)
+        if not match:
+            break
+        start_idx = match.start()
+        attempts += 1
+        try:
+            value, end_idx = decoder.raw_decode(content, start_idx)
+        except json.JSONDecodeError:
+            pos = start_idx + 1
             continue
-            
-        # Try to find a complete JSON structure starting from this position
-        for end_idx in range(len(content), start_idx, -1):
-            potential_json = content[start_idx:end_idx]
-            try:
-                # Test if this is valid JSON
-                json.loads(potential_json)
-                return potential_json
-            except json.JSONDecodeError:
-                continue
+        candidate = content[start_idx:end_idx]
+        # Skip incidental fragments of the model's reasoning such as "[1]" or "{}":
+        # prefer the earliest value that is an object or an array holding structures.
+        if isinstance(value, dict) and value or (isinstance(value, list) and any(isinstance(v, (dict, list)) for v in value)):
+            return candidate
+        if fallback_candidate is None:
+            fallback_candidate = candidate
+        pos = end_idx
+    if fallback_candidate is not None:
+        return fallback_candidate
     
     # If we couldn't find valid JSON, try looking for common JSON patterns
     # Look for content between triple backticks (even if not marked as json)
@@ -193,18 +209,20 @@ def parse_llm_json_response(raw_json: str) -> Dict[str, Any]:
     except json.JSONDecodeError as e:
         logger.warning(f"Initial JSON parsing failed: {e}. Attempting to fix common issues...")
         try:
-            # Try to fix common issues like single quotes instead of double quotes
-            fixed_json = sanitized_json.replace("'", '"')
-            parsed_data = json.loads(fixed_json)
-            logger.info("JSON parsing succeeded after replacing single quotes with double quotes.")
-        except json.JSONDecodeError:
-            # If that fails, try using ast.literal_eval
+            # Python-style literals (single-quoted strings) parse safely with literal_eval,
+            # which keeps apostrophes inside strings intact
+            parsed_data = ast.literal_eval(sanitized_json)
+            logger.info("JSON parsing succeeded using ast.literal_eval.")
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
+            # Last resort: blanket quote replacement. This corrupts apostrophes in text
+            # ("don't" -> "don"t"), so it only runs after the parsers above have failed.
             try:
-                parsed_data = ast.literal_eval(sanitized_json)
-                logger.info("JSON parsing succeeded using ast.literal_eval.")
-            except (SyntaxError, ValueError) as e:
-                logger.error(f"All JSON parsing attempts failed: {e}")
-                raise json.JSONDecodeError(f"Failed to parse JSON after multiple attempts: {e}", sanitized_json, 0)
+                fixed_json = sanitized_json.replace("'", '"')
+                parsed_data = json.loads(fixed_json)
+                logger.info("JSON parsing succeeded after replacing single quotes with double quotes.")
+            except json.JSONDecodeError as e2:
+                logger.error(f"All JSON parsing attempts failed: {e2}")
+                raise json.JSONDecodeError(f"Failed to parse JSON after multiple attempts: {e2}", sanitized_json, 0)
     
     # Apply recursive parsing to handle nested JSON strings
     return parse_json_string_recursively(parsed_data)

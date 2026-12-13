@@ -23,12 +23,20 @@ class QueryPreparer:
         self.model_dispatcher = model_dispatcher
         self.mission_id = mission_id
         # Use the correct config key "query_preparation" instead of "query_rewriting"
-        self.rewriting_model_type = config.AGENT_ROLE_MODEL_TYPE.get("query_preparation", "intelligent") # Default to intelligent for query preparation
+        self.rewriting_model_type = config.AGENT_ROLE_MODEL_TYPE.get("query_preparation", "fast") # Short query rewrites use the fast tier
         
         # Get the model name dynamically using the new system
         self.rewriting_model = get_model_name(self.rewriting_model_type)
             
         logger.info(f"QueryPreparer initialized using rewriting model: {self.rewriting_model} (model_type: {self.rewriting_model_type})")
+
+    def _current_rewriting_model(self) -> str:
+        """Resolve the model per call so settings changes apply to a long-lived instance."""
+        try:
+            return get_model_name(self.rewriting_model_type)
+        except Exception as e:
+            logger.warning(f"Could not re-resolve rewriting model ({e}); using {self.rewriting_model}")
+            return self.rewriting_model
 
     async def _call_rewriter_llm(
         self, 
@@ -45,10 +53,9 @@ class QueryPreparer:
             # Await the dispatcher's async method with cost tracking
             response, model_call_details = await self.model_dispatcher.dispatch( # <-- Use await
                 messages=messages,
-                model=self.rewriting_model,
-                # max_tokens is handled by dispatcher based on agent_mode/config now
-                # max_tokens=max_tokens, # Remove this line
-                # temperature=temperature, # Removed as it's likely handled by dispatcher/config now
+                model=self._current_rewriting_model(),
+                max_tokens=max_tokens, # dispatch() honors per-call overrides over the role defaults
+                temperature=temperature,
                 agent_mode="query_preparation", # <-- Use specific agent mode
                 mission_id=mission_id,  # Pass cost tracking parameters
                 log_queue=log_queue,
