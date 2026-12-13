@@ -365,6 +365,9 @@ class DocumentSagaBuilder:
     
     def _update_flag(self, flag_name: str, value: bool):
         """Update a boolean flag in the database."""
+        # Column names cannot be bound parameters, so only known flag columns may be interpolated
+        if flag_name not in ("has_pdf_file", "has_ai_metadata", "has_vector_embeddings", "has_markdown_file"):
+            raise ValueError(f"Unknown document flag: {flag_name!r}")
         try:
             query = text(f"UPDATE documents SET {flag_name} = :value WHERE id = :doc_id")
             self.db.execute(query, {'value': value, 'doc_id': self.doc_id})
