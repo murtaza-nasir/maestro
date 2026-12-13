@@ -518,8 +518,16 @@ Output:
                         '{"',  # JSON object start
                     ]
                 
+                    # If the whole reply already parses as JSON, don't slice it: the marker words
+                    # ("Output:", "Result:" ...) can legitimately appear inside the JSON text.
+                    try:
+                        json.loads(sanitize_json_string(llm_response_content))
+                        whole_reply_is_json = True
+                    except (json.JSONDecodeError, ValueError):
+                        whole_reply_is_json = False
+
                     # Check if response might contain thinking tokens
-                    for marker in thinking_end_markers:
+                    for marker in ([] if whole_reply_is_json else thinking_end_markers):
                         if marker in llm_response_content:
                             # Extract content after the marker
                             marker_pos = llm_response_content.rfind(marker)  # Use rfind to get last occurrence
@@ -588,126 +596,12 @@ Output:
                             last_error = parse_error
                             retry_count += 1
                             logger.warning(f"JSON parsing or Pydantic validation failed (attempt {retry_count}/{max_retries}): {parse_error}")
-                            
-                            # Try to fix common JSON issues
-                            if isinstance(parse_error, json.JSONDecodeError):
-                                    logger.info(f"Detected formatting preferences with start_research: '{formatting_preferences}'")
-                                    # Store formatting preferences to be added as a goal later
-                                    if self.controller and self.mission_id:
-                                        try:
-                                            # Add formatting preferences as a separate goal
-                                            goal_id = await self.controller.context_manager.add_goal(
-                                                mission_id=self.mission_id,
-                                                text=formatting_preferences,
-                                                source_agent=self.agent_name
-                                            )
-                                            if goal_id:
-                                                logger.info(f"Added formatting preferences as goal '{goal_id}': '{formatting_preferences}'")
-                                        except Exception as e:
-                                            logger.error(f"Failed to add formatting preferences as goal: {e}")
-                                
-                            elif intent == "refine_questions" and extracted_content:
-                                final_action = "refine_questions"
-                                final_request = extracted_content
-                                logger.info(f"Detected refine_questions intent. Feedback: '{final_request}'")
-                            
-                                # Handle formatting preferences if present with refine_questions
-                                if formatting_preferences and self.controller and self.mission_id:
-                                    logger.info(f"Detected formatting preferences with refine_questions: '{formatting_preferences}'")
-                                    try:
-                                        # Add formatting preferences as a separate goal
-                                        goal_id = await self.controller.context_manager.add_goal(
-                                            mission_id=self.mission_id,
-                                            text=formatting_preferences,
-                                            source_agent=self.agent_name
-                                        )
-                                        if goal_id:
-                                            logger.info(f"Added formatting preferences as goal '{goal_id}': '{formatting_preferences}'")
-                                    except Exception as e:
-                                        logger.error(f"Failed to add formatting preferences as goal: {e}")
-                                
-                            elif intent == "refine_goal" and extracted_content:
-                                final_action = "refine_goal"
-                                final_request = extracted_content
-                                logger.info(f"Detected refine_goal intent. Goal: '{final_request}'")
-                            
-                                # For refine_goal, the extracted_content already contains the formatting preferences
-                                # But if there are additional formatting preferences, handle them too
-                                if formatting_preferences and formatting_preferences != extracted_content and self.controller and self.mission_id:
-                                    logger.info(f"Detected additional formatting preferences with refine_goal: '{formatting_preferences}'")
-                                    try:
-                                        # Add additional formatting preferences as a separate goal
-                                        goal_id = await self.controller.context_manager.add_goal(
-                                            mission_id=self.mission_id,
-                                            text=formatting_preferences,
-                                            source_agent=self.agent_name
-                                        )
-                                        if goal_id:
-                                            logger.info(f"Added additional formatting preferences as goal '{goal_id}': '{formatting_preferences}'")
-                                    except Exception as e:
-                                        logger.error(f"Failed to add additional formatting preferences as goal: {e}")
-                                
-                            elif intent == "approve_questions":
-                                final_action = "approve_questions"
-                                final_request = None
-                                logger.info("Detected approve_questions intent.")
-                            
-                                # Handle formatting preferences if present with approve_questions
-                                if formatting_preferences and self.controller and self.mission_id:
-                                    logger.info(f"Detected formatting preferences with approve_questions: '{formatting_preferences}'")
-                                    try:
-                                        # Add formatting preferences as a separate goal
-                                        goal_id = await self.controller.context_manager.add_goal(
-                                            mission_id=self.mission_id,
-                                            text=formatting_preferences,
-                                            source_agent=self.agent_name
-                                        )
-                                        if goal_id:
-                                            logger.info(f"Added formatting preferences as goal '{goal_id}': '{formatting_preferences}'")
-                                    except Exception as e:
-                                        logger.error(f"Failed to add formatting preferences as goal: {e}")
-                                
-                            else:
-                                logger.info(f"Detected {intent} intent or failed to extract content.")
-                                if DEBUG_MESSENGER:
-                                    logger.info("MESSENGER AGENT DEBUG - UNRECOGNIZED/NONE INTENT:")
-                                    logger.info("-" * 80)
-                                    logger.info(f"Intent value: {intent!r}")
-                                    logger.info(f"Extracted content: {extracted_content!r}")
-                                    logger.info(f"This means either intent is None or not a recognized action")
-                                    logger.info("-" * 80)
-                            
-                                # Handle formatting preferences for chat intent too
-                                if formatting_preferences and self.controller and self.mission_id:
-                                    logger.info(f"Detected formatting preferences with {intent} intent: '{formatting_preferences}'")
-                                    try:
-                                        # Add formatting preferences as a separate goal
-                                        goal_id = await self.controller.context_manager.add_goal(
-                                            mission_id=self.mission_id,
-                                            text=formatting_preferences,
-                                            source_agent=self.agent_name
-                                        )
-                                        if goal_id:
-                                            logger.info(f"Added formatting preferences as goal '{goal_id}': '{formatting_preferences}'")
-                                    except Exception as e:
-                                        logger.error(f"Failed to add formatting preferences as goal: {e}")
-                            
-                            # Store thoughts in scratchpad if available
-                            if thoughts:
-                                # Format the scratchpad entry with timestamp
-                                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            
-                                # Combine with existing scratchpad if available
-                                if agent_scratchpad:
-                                    scratchpad_update = f"{agent_scratchpad}\n\n[{timestamp}] {thoughts}"
-                                else:
-                                    scratchpad_update = f"[{timestamp}] {thoughts}"
-
-                        except (json.JSONDecodeError, ValueError, ValidationError) as parse_error:
-                            # Store the error for retry
-                            last_error = parse_error
-                            retry_count += 1
-                            logger.warning(f"JSON parsing or Pydantic validation failed (attempt {retry_count}/{max_retries}): {parse_error}")
+                            # Tell the model what went wrong so the retry is not an identical resend
+                            messages.append({"role": "assistant", "content": llm_response_content[:2000]})
+                            messages.append({"role": "user", "content": (
+                                f"Your previous reply could not be parsed or validated: {str(parse_error)[:500]}. "
+                                "Reply again with ONLY a single valid JSON object that matches the required schema."
+                            )})
                         
                             # Try to fix common JSON issues
                             if isinstance(parse_error, json.JSONDecodeError):
@@ -844,6 +738,7 @@ Output:
                                         
                                             # If we reached here, the fix worked, skip the original error handling
                                             logger.info("JSON parsing successful after simple fix.")
+                                            break  # repaired: leave the retry loop instead of calling the LLM again
                                         except Exception as retry_e:
                                             logger.error(f"Failed to parse JSON even after fix: {retry_e}")
                                             final_response = "Sorry, I had trouble understanding the format of my own thoughts."
@@ -862,6 +757,8 @@ Output:
                             logger.info("-" * 80)
                         last_error = "No JSON found in response"
                         retry_count += 1
+                        messages.append({"role": "assistant", "content": llm_response_content[:2000]})
+                        messages.append({"role": "user", "content": "Your previous reply contained no JSON object. Reply again with ONLY a single valid JSON object that matches the required schema."})
                 else:
                     logger.error(f"LLM response was empty or invalid (attempt {retry_count + 1}/{max_retries}).")
                     if DEBUG_MESSENGER:
