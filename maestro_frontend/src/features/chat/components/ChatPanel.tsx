@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
+import rehypeSanitize from 'rehype-sanitize'
 import { useChatStore } from '../store'
 import { useMissionStore } from '../../mission/store'
 import { getDocumentGroups } from '../../documents/api'
@@ -824,7 +825,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
                     <div className="prose prose-xs max-w-none text-current text-sm">
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
-                        rehypePlugins={[rehypeRaw]}
+                        rehypePlugins={[rehypeRaw, rehypeSanitize]}
                         components={{
                           // Customize link rendering
                           a: ({node, ...props}) => <a {...props} target="_blank" rel="noopener noreferrer" className={msg.role === 'user' ? "text-primary-foreground/80 hover:underline" : "text-primary hover:underline"} />,
