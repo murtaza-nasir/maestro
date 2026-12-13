@@ -150,6 +150,13 @@ def deps(monkeypatch):
     monkeypatch.setitem(sys.modules, "database.crud", fake_crud)
     monkeypatch.setitem(sys.modules, "database.database", fake_database)
     monkeypatch.setitem(sys.modules, "database.models", fake_models)
+    # If another test already imported the real database package, `from database import crud`
+    # reads the package attribute rather than sys.modules, so patch those too.
+    database_pkg = sys.modules.get("database")
+    if database_pkg is not None:
+        monkeypatch.setattr(database_pkg, "crud", fake_crud, raising=False)
+        monkeypatch.setattr(database_pkg, "database", fake_database, raising=False)
+        monkeypatch.setattr(database_pkg, "models", fake_models, raising=False)
     monkeypatch.delitem(sys.modules, "auth.dependencies", raising=False)
     module = importlib.import_module("auth.dependencies")
     yield module, security
