@@ -1,4 +1,10 @@
 import pytest
+
+# These tests import the full backend stack, which needs torch (installed in the
+# Docker image, not in the light dev/CI environment).
+pytest.importorskip("torch")
+
+import pytest
 import asyncio
 from unittest.mock import patch, AsyncMock, MagicMock, call
 from typer.testing import CliRunner

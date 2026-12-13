@@ -1,3 +1,9 @@
+import pytest
+
+# These tests import the full backend stack, which needs torch (installed in the
+# Docker image, not in the light dev/CI environment).
+pytest.importorskip("torch")
+
 import unittest
 from unittest.mock import MagicMock, patch
 from pathlib import Path

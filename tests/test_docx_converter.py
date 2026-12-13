@@ -1,3 +1,9 @@
+import pytest
+
+# These tests import the full backend stack, which needs weasyprint (installed in the
+# Docker image, not in the light dev/CI environment).
+pytest.importorskip("weasyprint")
+
 #!/usr/bin/env python3
 """
 Test script for the markdown_to_docx converter.
