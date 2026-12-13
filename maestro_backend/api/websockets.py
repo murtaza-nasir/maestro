@@ -79,8 +79,9 @@ async def websocket_document_updates(websocket: WebSocket, user_id: str):
     """
     connection_id = None
     try:
-        # Extract and validate JWT token from query parameters
-        token = websocket.query_params.get("token")
+        # Extract and validate JWT token (?token= or, for trusted origins, the HttpOnly cookie)
+        from auth.dependencies import get_websocket_token
+        token = get_websocket_token(websocket)
         
         if not token:
             logger.debug(f"WebSocket connection rejected: No authentication token for user {user_id}")
@@ -107,7 +108,7 @@ async def websocket_document_updates(websocket: WebSocket, user_id: str):
         try:
             from database import crud
             user = crud.get_user_by_username(db, username=username)
-            if user is None or str(user.id) != user_id:
+            if user is None or not user.is_active or str(user.id) != user_id:
                 logger.debug(f"WebSocket connection rejected: User mismatch. Expected {user_id}, got {user.id if user else None}")
                 await websocket.close(code=1008, reason="User not found or mismatch")
                 return
@@ -175,10 +176,9 @@ async def websocket_research_updates(websocket: WebSocket):
     """
     connection_id = None
     try:
-        # Extract and validate JWT token
-        token = websocket.query_params.get("token")
-        if not token:
-            token = websocket.cookies.get("access_token")
+        # Extract and validate JWT token (?token= or, for trusted origins, the HttpOnly cookie)
+        from auth.dependencies import get_websocket_token
+        token = get_websocket_token(websocket)
             
         if not token:
             await websocket.close(code=1008, reason="Missing authentication token")
@@ -204,7 +204,7 @@ async def websocket_research_updates(websocket: WebSocket):
         try:
             from database import crud
             user = crud.get_user_by_username(db, username=username)
-            if user is None:
+            if user is None or not user.is_active:
                 logger.debug(f"WebSocket connection rejected: User not found")
                 await websocket.close(code=1008, reason="User not found")
                 return
@@ -266,7 +266,9 @@ async def websocket_research_updates(websocket: WebSocket):
                     elif msg_type == "subscribe":
                         # Subscribe to updates for a specific mission
                         mission_id = message.get("mission_id")
-                        if mission_id:
+                        if mission_id and not await _owns_mission(user_id, mission_id):
+                            await _send_mission_access_error(websocket, mission_id)
+                        elif mission_id:
                             await websocket_manager.subscribe_to_mission(connection_id, mission_id)
                             logger.info(f"User {username} subscribed to mission {mission_id}")
                             
@@ -288,7 +290,9 @@ async def websocket_research_updates(websocket: WebSocket):
                     elif msg_type == "get_logs":
                         # Request logs for a specific mission
                         mission_id = message.get("mission_id")
-                        if mission_id:
+                        if mission_id and not await _owns_mission(user_id, mission_id):
+                            await _send_mission_access_error(websocket, mission_id)
+                        elif mission_id:
                             await send_mission_logs(websocket, mission_id, username)
                             
                 except asyncio.TimeoutError:
@@ -311,6 +315,32 @@ async def websocket_research_updates(websocket: WebSocket):
     except Exception as e:
         logger.error(f"Research WebSocket error: {e}")
         await websocket.close(code=1011, reason="Internal error")
+
+async def _owns_mission(user_id: str, mission_id: str) -> bool:
+    """DB ownership check for a mission (run off the event loop)."""
+    def check():
+        from database.database import SessionLocal
+        from auth.dependencies import user_owns_mission
+        db = SessionLocal()
+        try:
+            return user_owns_mission(db, str(mission_id), int(user_id))
+        finally:
+            db.close()
+    try:
+        return await asyncio.to_thread(check)
+    except Exception as e:
+        logger.error(f"Mission ownership check failed: {e}")
+        return False
+
+
+async def _send_mission_access_error(websocket: WebSocket, mission_id: str):
+    await websocket.send_text(json.dumps({
+        "type": "error",
+        "mission_id": mission_id,
+        "message": "Mission not found or access denied",
+        "timestamp": time.time()
+    }))
+
 
 async def send_initial_mission_data(websocket: WebSocket, mission_id: str, username: str):
     """Send initial data when subscribing to a mission."""
@@ -481,8 +511,9 @@ async def websocket_writing_updates(websocket: WebSocket, session_id: str):
     """
     connection_id = None
     try:
-        # Extract and validate JWT token from query parameters
-        token = websocket.query_params.get("token")
+        # Extract and validate JWT token (?token= or, for trusted origins, the HttpOnly cookie)
+        from auth.dependencies import get_websocket_token
+        token = get_websocket_token(websocket)
         
         if not token:
             logger.debug(f"WebSocket connection rejected: No authentication token for writing session {session_id}")
@@ -509,7 +540,7 @@ async def websocket_writing_updates(websocket: WebSocket, session_id: str):
         try:
             from database import crud
             user = crud.get_user_by_username(db, username=username)
-            if user is None:
+            if user is None or not user.is_active:
                 logger.debug(f"WebSocket connection rejected: User not found for writing session {session_id}")
                 await websocket.close(code=1008, reason="User not found")
                 return

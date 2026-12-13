@@ -7,7 +7,7 @@ import asyncio
 import queue
 from datetime import datetime
 
-from auth.dependencies import get_current_user_from_cookie, get_db
+from auth.dependencies import get_current_user_from_cookie, get_db, ensure_mission_owned
 from database.models import User
 from sqlalchemy.orm import Session
 # Import the shared instances from missions API
@@ -61,6 +61,13 @@ async def chat_with_ai(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI chat service is not available. Please try again later."
         )
+
+    # The chat and (optional) mission must belong to the caller
+    from database import crud as _crud
+    if not _crud.get_chat(db, chat_id=request.chat_id, user_id=current_user.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
+    if request.mission_id:
+        ensure_mission_owned(db, request.mission_id, current_user)
     
     try:
         # Convert ChatMessage objects to tuples for the AgentController
@@ -334,9 +341,11 @@ async def generate_research_questions(
 async def refine_research_questions(
     request: QuestionRefinementRequest,
     current_user: User = Depends(get_current_user_from_cookie),
-    agent_controller = Depends(get_user_specific_agent_controller)
+    agent_controller = Depends(get_user_specific_agent_controller),
+    db: Session = Depends(get_db)
 ):
     """Refine research questions based on user feedback using UserInteractionManager."""
+    ensure_mission_owned(db, request.mission_id, current_user)
     if not agent_controller:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -366,9 +375,11 @@ async def refine_research_questions(
 async def approve_research_questions(
     request: ResearchApprovalRequest,
     current_user: User = Depends(get_current_user_from_cookie),
-    agent_controller = Depends(get_user_specific_agent_controller)
+    agent_controller = Depends(get_user_specific_agent_controller),
+    db: Session = Depends(get_db)
 ):
     """Approve final questions and start the research process using UserInteractionManager."""
+    ensure_mission_owned(db, request.mission_id, current_user)
     if not agent_controller:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
