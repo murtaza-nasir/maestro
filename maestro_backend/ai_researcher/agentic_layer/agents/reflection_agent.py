@@ -307,7 +307,8 @@ Provide ONLY a single JSON object conforming EXACTLY to the ReflectionOutput sch
                     # Don't pass mission_id - _call_llm gets it from self.mission_id
                     log_queue=log_queue, # Pass log_queue for UI updates
                     update_callback=update_callback, # Pass update_callback for UI updates
-                    log_llm_call=False # Disable logging here to prevent duplicate logs (handled by reflection_manager)
+                    log_llm_call=False, # Disable logging here to prevent duplicate logs (handled by reflection_manager)
+                    raise_on_format_error=True # let json_schema 400s reach the json_object fallback below
                 )
 
                 if response and response.choices and response.choices[0].message.content:
