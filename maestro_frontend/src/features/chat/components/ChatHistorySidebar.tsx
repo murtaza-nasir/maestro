@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { useChatStore } from '../store'
@@ -27,22 +28,28 @@ export const ChatHistorySidebar: React.FC<ChatHistorySidebarProps> = React.memo(
   const [chatToDelete, setChatToDelete] = useState<{ id: string; title: string } | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   
-  const { 
-    chats, 
-    activeChat,
-    isLoading,
-    hasMore,
-    loadChats,
-    loadMoreChats,
-    searchChats,
-    createChat, 
-    setActiveChat, 
-    updateChatTitle, 
-    deleteChat,
-    clearError
-  } = useChatStore()
+  const { chats, activeChat, isLoading, hasMore, loadChats, loadMoreChats, searchChats, createChat, setActiveChat, updateChatTitle, deleteChat, clearError } = useChatStore(
+    useShallow((state) => ({
+      chats: state.chats,
+      activeChat: state.activeChat,
+      isLoading: state.isLoading,
+      hasMore: state.hasMore,
+      loadChats: state.loadChats,
+      loadMoreChats: state.loadMoreChats,
+      searchChats: state.searchChats,
+      createChat: state.createChat,
+      setActiveChat: state.setActiveChat,
+      updateChatTitle: state.updateChatTitle,
+      deleteChat: state.deleteChat,
+      clearError: state.clearError,
+    }))
+  )
   
-  const { missions } = useMissionStore()
+  const { missions } = useMissionStore(
+    useShallow((state) => ({
+      missions: state.missions,
+    }))
+  )
   const { setView } = useViewStore()
   const navigate = useNavigate()
   const location = useLocation()

@@ -29,11 +29,12 @@ export const MathMarkdown: React.FC<MathMarkdownProps> = ({
   useEffect(() => {
     // Dynamically load KaTeX CSS only if we detect math content
     if (content && (content.includes('$') || content.includes('\\('))) {
-      // Check if KaTeX CSS is already loaded
-      const existingKatexLink = document.querySelector('link[href*="katex.min.css"]')
+      // Check if KaTeX CSS is already loaded (inject once, shared by all instances)
+      const existingKatexLink = document.getElementById('katex-css') || document.querySelector('link[href*="katex.min.css"]')
       
       if (!existingKatexLink) {
         const link = document.createElement('link')
+        link.id = 'katex-css'
         link.rel = 'stylesheet'
         link.href = 'https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css'
         link.crossOrigin = 'anonymous'

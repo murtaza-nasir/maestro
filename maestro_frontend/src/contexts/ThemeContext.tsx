@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { createContext, useContext, useEffect, useCallback } from 'react';
 import { useSettingsStore } from '../features/auth/components/SettingsStore';
 
@@ -15,7 +16,13 @@ interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { draftSettings, setDraftSettings, loadSettings } = useSettingsStore();
+  const { draftSettings, setDraftSettings, loadSettings } = useSettingsStore(
+    useShallow((state) => ({
+      draftSettings: state.draftSettings,
+      setDraftSettings: state.setDraftSettings,
+      loadSettings: state.loadSettings,
+    }))
+  );
 
   const theme = draftSettings?.appearance?.theme || 'light';
   const colorScheme = draftSettings?.appearance?.color_scheme || 'default';

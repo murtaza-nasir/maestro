@@ -4,8 +4,9 @@
  */
 import React from 'react'
 import { unifiedWebSocketService, useUnifiedWebSocket } from './unifiedWebSocketService'
-import { useMissionStore, type Log } from '../features/mission/store'
+import { useMissionStore, MAX_MISSION_LOGS, type Log } from '../features/mission/store'
 import { ensureDate } from '../utils/timezone'
+import { emitToast } from '../utils/toastBus'
 
 interface WebSocketMessage {
   type: string
@@ -19,6 +20,11 @@ class ResearchWebSocketService {
   private listeners: Map<string, Set<(data: any) => void>> = new Map()
   private missionHandlers: Map<string, () => void> = new Map() // Store cleanup functions for mission handlers
 
+  constructor() {
+    // Logout / user switch closes the sockets; drop mission subscriptions with them
+    unifiedWebSocketService.onTeardown(() => this.disconnect())
+  }
+
   async connect(): Promise<void> {
     // console.log('ResearchWebSocketService.connect() called, existing key:', this.connectionKey)
     
@@ -29,27 +35,27 @@ class ResearchWebSocketService {
       onMessage: (message) => {
         // console.log('ResearchWebSocketService received message:', message.type, message.mission_id)
         this.handleMessage(message)
+      },
+      // Runs on every (re)open: re-send subscriptions the server forgot when the socket dropped
+      resubscribe: () => {
+        this.subscribedMissions.forEach(missionId => {
+          this.send({
+            type: 'subscribe',
+            mission_id: missionId
+          })
+        })
       }
     })
     // console.log('ResearchWebSocketService connected with key:', this.connectionKey)
-    
-    // Resubscribe to all missions after connection
-    if (this.subscribedMissions.size > 0) {
-      // console.log('Resubscribing to missions:', Array.from(this.subscribedMissions))
-      this.subscribedMissions.forEach(missionId => {
-        this.send({
-          type: 'subscribe',
-          mission_id: missionId
-        })
-      })
-    }
   }
 
   disconnect() {
-    // Mark as intentional disconnect
+    // Drop all mission subscriptions and their per-mission handlers
+    this.missionHandlers.forEach(cleanup => cleanup())
+    this.missionHandlers.clear()
     this.subscribedMissions.clear()
     this.listeners.clear()
-    // Don't actually disconnect - let unified service manage
+    this.connectionKey = null
   }
 
   subscribeMission(missionId: string) {
@@ -65,11 +71,14 @@ class ResearchWebSocketService {
     // Set up persistent handlers for this mission at the service level
     this.setupMissionHandlers(missionId)
     
-    // Send subscription message through unified service
-    this.send({
-      type: 'subscribe',
-      mission_id: missionId
-    })
+    // Send subscription message through unified service. If the socket isn't open yet,
+    // the resubscribe hook sends it on connect, so don't queue a duplicate.
+    if (this.isConnected()) {
+      this.send({
+        type: 'subscribe',
+        mission_id: missionId
+      })
+    }
     // console.log(`Subscribed to mission ${missionId}`)
   }
 
@@ -87,10 +96,12 @@ class ResearchWebSocketService {
       this.missionHandlers.delete(missionId)
     }
     
-    this.send({
-      type: 'unsubscribe',
-      mission_id: missionId
-    })
+    if (this.isConnected()) {
+      this.send({
+        type: 'unsubscribe',
+        mission_id: missionId
+      })
+    }
     // console.log(`Unsubscribed from mission ${missionId}`)
   }
 
@@ -148,13 +159,12 @@ class ResearchWebSocketService {
         const currentState = useMissionStore.getState()
         const existingLogs = currentState.missionLogs[missionId] || []
         
-        let updatedLogs: Log[]
         if (message.action === 'replace') {
           // Clear cache on replace
           logKeyCache.clear()
           cacheInitialized = true
           newLogs.forEach(log => logKeyCache.add(getLogKey(log)))
-          updatedLogs = newLogs
+          currentState.setMissionLogs(missionId, newLogs)
         } else {
           // Initialize cache from existing logs only once per mission subscription
           if (!cacheInitialized && existingLogs.length > 0) {
@@ -175,15 +185,18 @@ class ResearchWebSocketService {
             return true
           })
           
-          updatedLogs = [...existingLogs, ...uniqueNewLogs].sort(
-            (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
-          )
+          // Incremental: the store only merges and persists the new entries
           if (uniqueNewLogs.length > 0) {
-            // console.log(`Appended ${uniqueNewLogs.length} new logs for mission ${missionId}`)
+            currentState.appendMissionLogs(missionId, uniqueNewLogs)
+          }
+
+          // Keep the dedup cache in step with the capped in-memory log list
+          if (logKeyCache.size > MAX_MISSION_LOGS) {
+            logKeyCache.clear()
+            const retained = useMissionStore.getState().missionLogs[missionId] || []
+            retained.forEach(log => logKeyCache.add(getLogKey(log)))
           }
         }
-        
-        currentState.setMissionLogs(missionId, updatedLogs)
       }).catch(error => {
         console.error('Error processing logs update:', error)
       })
@@ -200,14 +213,17 @@ class ResearchWebSocketService {
         
         // When mission completes, switch to draft tab and add a completion message
         if (message.status === 'completed') {
-          setActiveTab('draft')
-          console.log('Mission completed - switching to draft tab')
-          
           // Add completion message to the chat
           try {
             // Import chat store dynamically to avoid circular dependencies
             const { useChatStore } = await import('../features/chat/store')
             const chatStore = useChatStore.getState()
+            
+            // Only steal the tab if the user is actually viewing this mission
+            if (chatStore.activeChat?.missionId === missionId) {
+              setActiveTab('draft')
+              console.log('Mission completed - switching to draft tab')
+            }
             
             // Find the chat associated with this mission
             const chat = chatStore.chats.find(c => c.missionId === missionId)
@@ -221,6 +237,11 @@ class ResearchWebSocketService {
             }
           } catch (error) {
             console.error('Failed to add completion message to chat:', error)
+            emitToast({
+              type: 'warning',
+              title: 'Mission completed',
+              message: 'The research finished, but the completion message could not be added to the chat.'
+            })
           }
         }
       }
@@ -463,8 +484,6 @@ export function useResearchWebSocket() {
     onConnect: () => {
       setIsConnected(true)
       setError(null)
-      // Re-establish research WebSocket connection to re-subscribe to missions
-      researchWebSocket.connect().catch(console.error)
     },
     onDisconnect: () => {
       setIsConnected(false)

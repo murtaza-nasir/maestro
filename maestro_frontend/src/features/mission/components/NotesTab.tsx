@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { MathMarkdown } from '../../../components/markdown/MathMarkdown'
 import { Card, CardContent } from '../../../components/ui/card'
@@ -14,7 +15,13 @@ interface NotesTabProps {
 }
 
 export const NotesTab: React.FC<NotesTabProps> = ({ missionId }) => {
-  const { activeMission, setMissionNotes, appendMissionNotes } = useMissionStore()
+  const { activeMission, setMissionNotes, appendMissionNotes } = useMissionStore(
+    useShallow((state) => ({
+      activeMission: state.activeMission,
+      setMissionNotes: state.setMissionNotes,
+      appendMissionNotes: state.appendMissionNotes,
+    }))
+  )
   const { addToast } = useToast()
   const [notes, setNotes] = useState<Note[]>([])
   const [searchTerm, setSearchTerm] = useState('')

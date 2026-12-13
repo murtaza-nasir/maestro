@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useEffect } from 'react'
 import { SplitPaneLayout } from '../../../components/layout/SplitPaneLayout'
 import { WritingChatPanel } from './WritingChatPanel'
@@ -5,16 +6,18 @@ import { DraftPanel } from './DraftPanel'
 import { useWritingStore } from '../store'
 
 export const WritingView: React.FC = () => {
-  const { 
-    disconnectWebSocket, 
-    connectWebSocket, 
-    currentSession,
-    activeChat,
-    getSessionLoading,
-    setSessionLoading,
-    setAgentStatus,
-    getCurrentMessages
-  } = useWritingStore()
+  const { disconnectWebSocket, connectWebSocket, currentSession, activeChat, getSessionLoading, setSessionLoading, setAgentStatus, getCurrentMessages } = useWritingStore(
+    useShallow((state) => ({
+      disconnectWebSocket: state.disconnectWebSocket,
+      connectWebSocket: state.connectWebSocket,
+      currentSession: state.currentSession,
+      activeChat: state.activeChat,
+      getSessionLoading: state.getSessionLoading,
+      setSessionLoading: state.setSessionLoading,
+      setAgentStatus: state.setAgentStatus,
+      getCurrentMessages: state.getCurrentMessages,
+    }))
+  )
   
   // Reconnect WebSocket when component mounts and disconnect when unmounts
   useEffect(() => {

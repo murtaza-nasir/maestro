@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Button } from '../../../components/ui/button';
 import { Card, CardContent } from '../../../components/ui/card';
@@ -54,13 +55,15 @@ export const DraftPanel: React.FC = () => {
   // Debounced content for auto-save
   const debouncedContent = useDebounce(localContent, 2000);
   
-  const {
-    currentDraft,
-    currentSession,
-    setCurrentDraft,
-    getSessionLoading,
-    saveDraftChanges,
-  } = useWritingStore();
+  const { currentDraft, currentSession, setCurrentDraft, getSessionLoading, saveDraftChanges } = useWritingStore(
+    useShallow((state) => ({
+      currentDraft: state.currentDraft,
+      currentSession: state.currentSession,
+      setCurrentDraft: state.setCurrentDraft,
+      getSessionLoading: state.getSessionLoading,
+      saveDraftChanges: state.saveDraftChanges,
+    }))
+  );
   
   // Get loading state for current session
   const isLoading = currentSession ? getSessionLoading(currentSession.id) : false;

@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useMissionStore } from '../store';
+import { useMissionStore, type Log } from '../store';
 import { 
   AgentActivityLog, 
   MissionStatsDashboard, 
   AgentStatusIndicator,
 } from '../../../components/mission';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../components/ui/tabs';
+
+const EMPTY_LOGS: Log[] = [];
 
 interface AgentsTabProps {
   missionId: string;
@@ -24,12 +26,11 @@ export const AgentsTab: React.FC<AgentsTabProps> = ({
   isLoadingMoreLogs,
   totalLogsCount
 }) => {
-  const { activeMission, missionLogs } = useMissionStore();
+  const activeMission = useMissionStore((state) => state.activeMission);
+  // Select only this mission's logs (shared with ResearchPanel)
+  const logs = useMissionStore((state) => state.missionLogs[missionId]) ?? EMPTY_LOGS;
   const [isLoading, setIsLoading] = useState(false);
 
-  // Get logs from the store (shared with ResearchPanel)
-  const logs = missionLogs[missionId] || [];
-  
   // Debug logging to understand what's happening
   useEffect(() => {
     // console.log(`AgentsTab: missionId=${missionId}, logs.length=${logs.length}`);

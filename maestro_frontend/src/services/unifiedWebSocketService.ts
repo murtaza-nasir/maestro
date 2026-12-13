@@ -3,7 +3,7 @@
  * Centralizes all WebSocket connections to prevent duplicates and manage connections efficiently
  */
 import React from 'react'
-import { useAuthStore } from '../features/auth/store'
+import { useAuthStore } from '../features/auth/store' // logout teardown + reconnect gating
 
 interface WebSocketMessage {
   type: string
@@ -19,6 +19,8 @@ interface ConnectionConfig {
   onConnect?: () => void
   onDisconnect?: () => void
   onError?: (error: Error) => void
+  /** Called on every (re)open, before queued messages are flushed. Use it to restore server-side subscriptions. */
+  resubscribe?: () => void
 }
 
 interface ManagedConnection {
@@ -30,22 +32,41 @@ interface ManagedConnection {
   reconnectTimer?: number
   pingInterval?: number
   lastPing: number
+  closedByClient: boolean  // True once disconnect() was requested; suppresses reconnects
   messageQueue: WebSocketMessage[]
-  messageCache: Set<string>  // For deduplication
+  messageCache: Map<string, number>  // messageId -> arrival time, for deduplication
   listeners: Map<string, Set<(data: any) => void>>
 }
 
 class UnifiedWebSocketService {
   private static instance: UnifiedWebSocketService
   private connections: Map<string, ManagedConnection> = new Map()
-  private maxReconnectAttempts = 5
   private reconnectDelay = 1000
+  private maxReconnectDelay = 30000  // Cap for exponential backoff
+  private teardownHandlers: Set<() => void> = new Set()
   private pingIntervalTime = 20000  // 20 seconds
   private messageCacheTTL = 1000  // 1 second for deduplication
 
   private constructor() {
     // Singleton pattern
-    // console.log('UnifiedWebSocketService initialized')
+    if (typeof window !== 'undefined') {
+      // Reconnect promptly when the network returns or the tab becomes visible again
+      window.addEventListener('online', () => this.reconnectAll())
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          this.reconnectAll()
+        }
+      })
+
+      // Tear everything down on logout or when a different user signs in
+      useAuthStore.subscribe((state, prev) => {
+        const loggedOut = prev.isAuthenticated && !state.isAuthenticated
+        const userChanged = !!prev.user && !!state.user && prev.user.id !== state.user.id
+        if (loggedOut || userChanged) {
+          this.disconnectAll()
+        }
+      })
+    }
   }
 
   static getInstance(): UnifiedWebSocketService {
@@ -78,6 +99,9 @@ class UnifiedWebSocketService {
       }
       if (config.onError) {
         connection.config.onError = config.onError
+      }
+      if (config.resubscribe) {
+        connection.config.resubscribe = config.resubscribe
       }
       
       // Connection exists, check if it's active
@@ -123,8 +147,9 @@ class UnifiedWebSocketService {
       isConnected: false,
       reconnectAttempts: 0,
       lastPing: Date.now(),
+      closedByClient: false,
       messageQueue: [],
-      messageCache: new Set(),
+      messageCache: new Map(),
       listeners: new Map()
     }
   }
@@ -143,12 +168,20 @@ class UnifiedWebSocketService {
       return
     }
 
+    // A fresh attempt supersedes any pending scheduled retry
+    if (connection.reconnectTimer) {
+      clearTimeout(connection.reconnectTimer)
+      connection.reconnectTimer = undefined
+    }
+    connection.closedByClient = false
     connection.isConnecting = true
 
     try {
-      // Close existing connection if any
+      // Close existing connection if any (detach handlers so it can't trigger a reconnect)
       if (connection.ws) {
-        connection.ws.close()
+        const oldWs = connection.ws
+        oldWs.onopen = oldWs.onmessage = oldWs.onerror = oldWs.onclose = null
+        oldWs.close()
         connection.ws = null
       }
 
@@ -163,6 +196,7 @@ class UnifiedWebSocketService {
       
       // console.log(`Connecting to WebSocket: ${connectionKey}`)
       const ws = new WebSocket(wsUrl)
+      connection.ws = ws
 
       // Set up event handlers
       ws.onopen = () => {
@@ -173,6 +207,13 @@ class UnifiedWebSocketService {
         
         // Start ping interval
         this.startPingInterval(connectionKey)
+        
+        // Restore server-side subscriptions (no-op on first connect)
+        try {
+          connection.config.resubscribe?.()
+        } catch (error) {
+          console.error(`Error restoring subscriptions for ${connectionKey}:`, error)
+        }
         
         // Send queued messages
         this.flushMessageQueue(connectionKey)
@@ -212,8 +253,10 @@ class UnifiedWebSocketService {
         }
       }
 
-      ws.onclose = (event) => {
-        // console.log(`WebSocket closed for ${connectionKey}:`, event.code, event.reason)
+      ws.onclose = () => {
+        // Ignore events from a socket that has already been replaced
+        if (connection.ws && connection.ws !== ws) return
+
         connection.isConnecting = false
         connection.isConnected = false
         connection.ws = null
@@ -226,13 +269,11 @@ class UnifiedWebSocketService {
           connection.config.onDisconnect()
         }
         
-        // Attempt reconnection if not a clean close
-        if (event.code !== 1000 && connection.reconnectAttempts < this.maxReconnectAttempts) {
+        // Reconnect unless the client asked to close (including server-initiated normal closes)
+        if (!connection.closedByClient) {
           this.scheduleReconnect(connectionKey)
         }
       }
-
-      connection.ws = ws
     } catch (error) {
       console.error(`Failed to connect WebSocket ${connectionKey}:`, error)
       connection.isConnecting = false
@@ -242,8 +283,9 @@ class UnifiedWebSocketService {
         connection.config.onError(error as Error)
       }
       
-      // Schedule reconnection
-      if (connection.reconnectAttempts < this.maxReconnectAttempts) {
+      // Schedule reconnection unless logged out (the online/visibility handlers retry later).
+      // Check the auth state, not the token: with cookie auth there may be no token in JS.
+      if (!connection.closedByClient && useAuthStore.getState().isAuthenticated) {
         this.scheduleReconnect(connectionKey)
       }
     }
@@ -256,17 +298,35 @@ class UnifiedWebSocketService {
     const connection = this.connections.get(connectionKey)
     if (!connection) return
 
+    if (connection.reconnectTimer) {
+      clearTimeout(connection.reconnectTimer)
+    }
+
     connection.reconnectAttempts++
-    const delay = Math.min(
+    const ceiling = Math.min(
       this.reconnectDelay * Math.pow(2, connection.reconnectAttempts - 1),
-      30000  // Max 30 seconds
+      this.maxReconnectDelay
     )
+    // Jitter: 50-100% of the ceiling so clients don't reconnect in lockstep
+    const delay = Math.round(ceiling * (0.5 + Math.random() * 0.5))
 
     // console.log(`Scheduling reconnect for ${connectionKey} in ${delay}ms (attempt ${connection.reconnectAttempts})`)
 
     connection.reconnectTimer = window.setTimeout(() => {
+      connection.reconnectTimer = undefined
       this.connect(connectionKey)
     }, delay)
+  }
+
+  /**
+   * Retry every connection that is down right now (network back / tab visible)
+   */
+  private reconnectAll() {
+    this.connections.forEach((connection, connectionKey) => {
+      if (connection.isConnected || connection.isConnecting || connection.closedByClient) return
+      connection.reconnectAttempts = 0
+      this.connect(connectionKey)
+    })
   }
 
   /**
@@ -306,18 +366,19 @@ class UnifiedWebSocketService {
    * Check if a message is a duplicate
    */
   private isDuplicateMessage(connection: ManagedConnection, messageId: string): boolean {
+    const now = Date.now()
+
+    // Prune expired entries (Map preserves insertion order, so stop at the first fresh one)
+    for (const [id, seenAt] of connection.messageCache) {
+      if (now - seenAt <= this.messageCacheTTL) break
+      connection.messageCache.delete(id)
+    }
+
     if (connection.messageCache.has(messageId)) {
       return true
     }
 
-    // Add to cache
-    connection.messageCache.add(messageId)
-
-    // Clean old entries
-    setTimeout(() => {
-      connection.messageCache.delete(messageId)
-    }, this.messageCacheTTL)
-
+    connection.messageCache.set(messageId, now)
     return false
   }
 
@@ -439,9 +500,12 @@ class UnifiedWebSocketService {
     const connection = this.connections.get(connectionKey)
     if (!connection) return
 
+    connection.closedByClient = true
+
     // Clear reconnect timer
     if (connection.reconnectTimer) {
       clearTimeout(connection.reconnectTimer)
+      connection.reconnectTimer = undefined
     }
 
     // Stop ping interval
@@ -454,8 +518,35 @@ class UnifiedWebSocketService {
     }
 
     // Remove connection
+    connection.messageQueue = []
+    connection.messageCache.clear()
+    connection.listeners.clear()
     this.connections.delete(connectionKey)
     // console.log(`Disconnected: ${connectionKey}`)
+  }
+
+  /**
+   * Close every connection (logout / user switch) and notify dependent services
+   */
+  disconnectAll() {
+    Array.from(this.connections.keys()).forEach(key => this.disconnect(key))
+    this.teardownHandlers.forEach(handler => {
+      try {
+        handler()
+      } catch (error) {
+        console.error('Error in WebSocket teardown handler:', error)
+      }
+    })
+  }
+
+  /**
+   * Register a callback run by disconnectAll(); returns an unregister function
+   */
+  onTeardown(handler: () => void): () => void {
+    this.teardownHandlers.add(handler)
+    return () => {
+      this.teardownHandlers.delete(handler)
+    }
   }
 
   /**
@@ -535,6 +626,10 @@ export function useUnifiedWebSocket(config: ConnectionConfig) {
   const [isConnected, setIsConnected] = React.useState(false)
   const [error, setError] = React.useState<Error | null>(null)
 
+  // Keep the latest callbacks in a ref so the long-lived connection never calls stale closures
+  const configRef = React.useRef(config)
+  configRef.current = config
+
   React.useEffect(() => {
     let mounted = true
 
@@ -542,24 +637,26 @@ export function useUnifiedWebSocket(config: ConnectionConfig) {
       try {
         const key = await unifiedWebSocketService.getConnection({
           ...config,
+          // Only override onMessage when the caller supplied one (another service may own it)
+          onMessage: config.onMessage ? (message) => configRef.current.onMessage?.(message) : undefined,
           onConnect: () => {
             if (mounted) {
               setIsConnected(true)
               setError(null)
             }
-            config.onConnect?.()
+            configRef.current.onConnect?.()
           },
           onDisconnect: () => {
             if (mounted) {
               setIsConnected(false)
             }
-            config.onDisconnect?.()
+            configRef.current.onDisconnect?.()
           },
           onError: (err) => {
             if (mounted) {
               setError(err)
             }
-            config.onError?.(err)
+            configRef.current.onError?.(err)
           }
         })
         

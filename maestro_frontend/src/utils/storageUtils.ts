@@ -223,6 +223,21 @@ class MissionDataDB {
     });
   }
 
+  // Upsert logs without clearing the mission's existing entries (keyed by [mission_id, timestamp])
+  async appendLogs(missionId: string, logs: any[]): Promise<void> {
+    if (!this.db) await this.init();
+    
+    return new Promise((resolve, reject) => {
+      const transaction = this.db!.transaction(['logs'], 'readwrite');
+      const store = transaction.objectStore('logs');
+      logs.forEach(log => {
+        store.put({ ...log, mission_id: missionId });
+      });
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+    });
+  }
+
   async getMission(missionId: string): Promise<any> {
     if (!this.db) await this.init();
     

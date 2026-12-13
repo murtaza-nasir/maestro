@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { useParams } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
@@ -25,6 +26,7 @@ import { buildApiUrl, API_CONFIG } from '../../../config/api'
 import { MissionSettingsDialog } from '../../mission/components/MissionSettingsDialog'
 import { formatChatMessageTime } from '../../../utils/timezone'
 import { useTheme } from '../../../contexts/ThemeContext'
+import { MemoizedMessageContent } from './MemoizedMessageContent'
 
 interface ChatPanelProps {
   chatId?: string
@@ -59,19 +61,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
     // Not in SplitPaneLayout context, controls will be disabled
   }
   
-  const { 
-    chats, 
-    activeChat, 
-    isLoading: chatLoading,
-    createChat, 
-    setActiveChat, 
-    addMessage, 
-    updateChatTitle,
-    updateChat: updateChatInStore,
-    associateMissionWithChat
-  } = useChatStore()
+  const { chats, activeChat, isLoading: chatLoading, createChat, setActiveChat, addMessage, updateChatTitle, updateChat: updateChatInStore, associateMissionWithChat } = useChatStore(
+    useShallow((state) => ({
+      chats: state.chats,
+      activeChat: state.activeChat,
+      isLoading: state.isLoading,
+      createChat: state.createChat,
+      setActiveChat: state.setActiveChat,
+      addMessage: state.addMessage,
+      updateChatTitle: state.updateChatTitle,
+      updateChat: state.updateChat,
+      associateMissionWithChat: state.associateMissionWithChat,
+    }))
+  )
 
-  const { missions, clearActiveMission } = useMissionStore()
+  const { missions, clearActiveMission } = useMissionStore(
+    useShallow((state) => ({
+      missions: state.missions,
+      clearActiveMission: state.clearActiveMission,
+    }))
+  )
   
   // Get the current mission associated with the active chat
   const currentMission = activeChat?.missionId
@@ -821,6 +830,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
                       ? 'bg-primary text-primary-foreground rounded-br-md'
                       : 'bg-card border border-border text-text-primary rounded-bl-md shadow-sm'
                   }`}>
+                    <MemoizedMessageContent messageId={msg.id} content={msg.content}>
                     <div className="prose prose-xs max-w-none text-current text-sm">
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
@@ -859,6 +869,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
                         {msg.content}
                       </ReactMarkdown>
                     </div>
+                    </MemoizedMessageContent>
                     <p className={`text-xs mt-1 ${
                       msg.role === 'user' ? 'text-primary-foreground/80' : 'text-muted-foreground'
                     }`} style={{ fontSize: '0.7rem', opacity: 0.8 }}>
