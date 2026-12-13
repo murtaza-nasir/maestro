@@ -26,7 +26,7 @@ router = APIRouter(prefix="/api/writing", tags=["writing"])
 
 
 @router.get("/sessions", response_model=List[schemas.WritingSessionWithChat])
-async def get_writing_sessions(
+def get_writing_sessions(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
 ):
@@ -70,7 +70,7 @@ async def get_writing_sessions(
     return result
 
 @router.post("/chats", response_model=schemas.Chat)
-async def create_writing_chat(
+def create_writing_chat(
     chat_data: schemas.ChatCreate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -104,7 +104,7 @@ async def create_writing_chat(
         )
 
 @router.post("/sessions", response_model=schemas.WritingSession)
-async def create_writing_session(
+def create_writing_session(
     session_data: schemas.WritingSessionCreate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -168,7 +168,7 @@ async def create_writing_session(
 # Writing Session Stats Endpoints
 
 @router.get("/sessions/{session_id}/stats", response_model=schemas.WritingSessionStats)
-async def get_writing_session_stats(
+def get_writing_session_stats(
     session_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -205,7 +205,7 @@ async def get_writing_session_stats(
     )
 
 @router.post("/sessions/{session_id}/stats", response_model=schemas.WritingSessionStats)
-async def update_writing_session_stats(
+def update_writing_session_stats(
     session_id: str,
     stats_update: schemas.WritingSessionStatsUpdate,
     db: Session = Depends(get_db),
@@ -238,8 +238,9 @@ async def update_writing_session_stats(
     
     # Send real-time update via WebSocket
     try:
+        from anyio import from_thread
         from api.websockets import send_writing_stats_update
-        await send_writing_stats_update(session_id, {
+        from_thread.run(send_writing_stats_update, session_id, {
             "total_cost": float(updated_stats.total_cost),
             "total_prompt_tokens": updated_stats.total_prompt_tokens,
             "total_completion_tokens": updated_stats.total_completion_tokens,
@@ -264,7 +265,7 @@ async def update_writing_session_stats(
     )
 
 @router.post("/sessions/{session_id}/stats/clear", response_model=schemas.WritingSessionStats)
-async def clear_writing_session_stats(
+def clear_writing_session_stats(
     session_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -296,8 +297,9 @@ async def clear_writing_session_stats(
     
     # Send real-time update via WebSocket
     try:
+        from anyio import from_thread
         from api.websockets import send_writing_stats_update
-        await send_writing_stats_update(session_id, {
+        from_thread.run(send_writing_stats_update, session_id, {
             "total_cost": 0.0,
             "total_prompt_tokens": 0,
             "total_completion_tokens": 0,
@@ -322,7 +324,7 @@ async def clear_writing_session_stats(
     )
 
 @router.get("/sessions/{session_id}", response_model=schemas.WritingSessionWithDrafts)
-async def get_writing_session(
+def get_writing_session(
     session_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -374,7 +376,7 @@ async def get_writing_session(
 # Draft Management Endpoints
 
 @router.get("/sessions/{session_id}/messages", response_model=List[schemas.Message])
-async def get_writing_session_messages(
+def get_writing_session_messages(
     session_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -411,7 +413,7 @@ async def get_writing_session_messages(
     return messages
 
 @router.get("/sessions/{session_id}/draft", response_model=schemas.DraftWithReferences)
-async def get_current_draft(
+def get_current_draft(
     session_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -484,7 +486,7 @@ async def get_current_draft(
     return response_data
 
 @router.put("/sessions/{session_id}/draft", response_model=schemas.Draft)
-async def update_current_draft(
+def update_current_draft(
     session_id: str,
     draft_update: schemas.DraftUpdate,
     db: Session = Depends(get_db),
@@ -538,7 +540,7 @@ async def update_current_draft(
     return current_draft
 
 @router.post("/sessions/{session_id}/versions", response_model=schemas.Draft)
-async def create_draft_version(
+def create_draft_version(
     session_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -650,7 +652,7 @@ async def create_reference(
     return schemas.Reference.from_orm(reference)
 
 @router.put("/sessions/{session_id}", response_model=schemas.WritingSession)
-async def update_writing_session(
+def update_writing_session(
     session_id: str,
     session_update: schemas.WritingSessionUpdate,
     db: Session = Depends(get_db),
@@ -699,7 +701,7 @@ async def update_writing_session(
     return writing_session
 
 @router.delete("/sessions/{session_id}")
-async def delete_writing_session(
+def delete_writing_session(
     session_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -727,7 +729,7 @@ async def delete_writing_session(
     return {"message": "Writing session deleted successfully"}
 
 @router.get("/sessions/by-chat/{chat_id}", response_model=schemas.WritingSessionWithDrafts)
-async def get_writing_session_by_chat(
+def get_writing_session_by_chat(
     chat_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -810,7 +812,7 @@ async def update_reference(
 # Enhanced Writing Chat Endpoint - Non-blocking version
 
 @router.post("/enhanced-chat-stream")
-async def enhanced_writing_chat_stream(
+def enhanced_writing_chat_stream(
     request: schemas.EnhancedWritingChatRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
@@ -1084,14 +1086,14 @@ async def process_writing_chat_in_background(
         try:
             await send_streaming_chunk_update(session_id, f"\n❌ Error: {str(e)}\n")
             await send_agent_status_update(session_id, "error", str(e))
-        except:
+        except Exception:
             pass
     finally:
         db.close()
 
 
 @router.put("/sessions/{session_id}/settings", response_model=schemas.WritingSession)
-async def update_session_settings(
+def update_session_settings(
     session_id: str,
     settings_update: schemas.WritingSessionSettingsUpdate,
     db: Session = Depends(get_db),
@@ -1139,7 +1141,7 @@ class MarkdownContent(BaseModel):
     filename: Optional[str] = None
 
 @router.post("/sessions/{session_id}/draft/docx")
-async def export_draft_as_docx(
+def export_draft_as_docx(
     session_id: str,
     content: MarkdownContent,
     db: Session = Depends(get_db),
