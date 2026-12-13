@@ -1,3 +1,31 @@
+# MAESTRO - base compose file. Works on any host (no GPU required).
+#
+#   CPU-safe / default:  docker compose up -d
+#   NVIDIA GPU:          docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#   Force CPU mode:      docker compose -f docker-compose.cpu.yml up -d
+#   Recommended:         ./start.sh   (detects the GPU and picks the right files)
+#
+# Secrets (JWT_SECRET_KEY, ADMIN_PASSWORD) have no defaults: run ./setup-env.sh
+# (or ./start.sh on a fresh checkout) to generate a .env with random values.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+# Shared by the services that run the backend image.
+x-backend-volumes: &backend-volumes
+  - maestro-data:/app/ai_researcher/data
+  # HF_HOME inside the image is /home/app/.cache/huggingface; the host dir is unchanged.
+  - ./maestro_model_cache:/home/app/.cache/huggingface
+  - ./maestro_datalab_cache:/home/app/.cache/datalab
+  - ./reports:/app/reports
+  - ./maestro_backend/data:/app/data
+
+x-database-url: &database-url
+  DATABASE_URL: postgresql://${POSTGRES_USER:-maestro_user}:${POSTGRES_PASSWORD:-maestro_password}@${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-maestro_db}
+
 services:
   # PostgreSQL database for document management
   postgres:
@@ -6,15 +34,22 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-maestro_db}
       POSTGRES_USER: ${POSTGRES_USER:-maestro_user}
+      # The default is kept only so existing installs (whose data volume was
+      # initialised with it) keep working. New installs get a random password
+      # from ./setup-env.sh; changing it later does NOT change an existing volume.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-maestro_password}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./init-db:/docker-entrypoint-initdb.d
-    ports:
-      - "5432:5432"
+    # PostgreSQL is only reachable from other containers (the backend uses the
+    # compose network). To connect from the host with psql/pgAdmin, uncomment
+    # the line below - bound to localhost only, never expose it publicly.
+    # ports:
+    #   - "127.0.0.1:5432:5432"
     networks:
       - maestro-network
     restart: unless-stopped
+    logging: *default-logging
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maestro_user} -d ${POSTGRES_DB:-maestro_db}"]
       interval: 10s
@@ -31,11 +66,20 @@ services:
     ports:
       - "${MAESTRO_PORT:-80}:80"
     depends_on:
-      - backend
-      - frontend
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
     networks:
       - maestro-network
     restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   backend:
     build:
@@ -46,42 +90,42 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    volumes:
-      - maestro-data:/app/ai_researcher/data
-      - ./maestro_model_cache:/root/.cache/huggingface
-      - ./maestro_datalab_cache:/root/.cache/datalab
-      - ./reports:/app/reports
-      - ./maestro_backend/data:/app/data
+    volumes: *backend-volumes
     working_dir: /app
     environment:
-      - DEBUG_MESSENGER=true
-      - MESSENGER_SIMPLE_PROMPT=true
-      - DEBUG_PLANNING=true
-      - DEBUG_REFLECTION=true
-      - MAX_WORKER_THREADS=${MAX_WORKER_THREADS:-10}
-      - TZ=${TZ:-UTC}
-      - LOG_LEVEL=${LOG_LEVEL:-ERROR}
+      DEBUG_MESSENGER: ${DEBUG_MESSENGER:-false}
+      MESSENGER_SIMPLE_PROMPT: ${MESSENGER_SIMPLE_PROMPT:-true}
+      DEBUG_PLANNING: ${DEBUG_PLANNING:-false}
+      DEBUG_REFLECTION: ${DEBUG_REFLECTION:-false}
+      MAX_WORKER_THREADS: ${MAX_WORKER_THREADS:-10}
+      TZ: ${TZ:-UTC}
+      LOG_LEVEL: ${LOG_LEVEL:-ERROR}
+      # Development only: auto-restart the server on source changes
+      UVICORN_RELOAD: ${UVICORN_RELOAD:-false}
       # CORS configuration for reverse proxy support
-      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-*}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-*}
       # Allow all origins in development mode when using nginx proxy
-      - ALLOW_CORS_WILDCARD=${ALLOW_CORS_WILDCARD:-true}
+      ALLOW_CORS_WILDCARD: ${ALLOW_CORS_WILDCARD:-true}
       # PostgreSQL connection - uses environment variables
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-maestro_user}:${POSTGRES_PASSWORD:-maestro_password}@${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-maestro_db}
-      # Admin credentials for initial setup
-      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
-      # JWT Secret for authentication
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-your-secret-key-change-this}
+      <<: *database-url
+      # Admin credentials for initial setup (required, no default)
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env - run ./setup-env.sh}
+      # JWT secret for authentication (required, no default)
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env - run ./setup-env.sh}
     networks:
       - maestro-network
-    # GPU support - uncomment the following lines if you have a GPU and nvidia-container-toolkit installed
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ['${BACKEND_GPU_DEVICE:-0}']  
-              capabilities: [gpu]
+    restart: unless-stopped
+    logging: *default-logging
+    # The first start downloads/initialises models, so allow a long warm-up
+    # before an unhealthy verdict (dependants wait for this to turn healthy).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 60
+      start_period: 120s
+    # GPU support is added by docker-compose.gpu.yml (needs nvidia-container-toolkit)
 
   frontend:
     build:
@@ -90,18 +134,24 @@ services:
       # No build args needed - using relative URLs through nginx proxy
     image: maestro-frontend
     container_name: maestro-frontend
-    # Frontend is now only accessible through nginx, not directly exposed
-    # ports:
-    #   - "${FRONTEND_HOST}:${FRONTEND_PORT}:${FRONTEND_INTERNAL_PORT}"
+    # Frontend is only accessible through nginx, not directly exposed
     depends_on:
       - backend
     networks:
       - maestro-network
     environment:
       # API URLs (optional - using relative URLs through nginx proxy by default)
-      - VITE_SERVER_TIMEZONE=${VITE_SERVER_TIMEZONE:-UTC}
-      - TZ=${TZ:-UTC}
-      - LOG_LEVEL=${LOG_LEVEL:-ERROR}
+      VITE_SERVER_TIMEZONE: ${VITE_SERVER_TIMEZONE:-UTC}
+      TZ: ${TZ:-UTC}
+      LOG_LEVEL: ${LOG_LEVEL:-ERROR}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   doc-processor:
     build:
@@ -111,28 +161,20 @@ services:
     container_name: maestro-doc-processor
     command: ["python", "-u", "services/background_document_processor.py"]
     working_dir: /app
-    volumes:
-      - maestro-data:/app/ai_researcher/data
-      - ./maestro_model_cache:/root/.cache/huggingface
-      - ./maestro_datalab_cache:/root/.cache/datalab
-      - ./reports:/app/reports
-      - ./maestro_backend/data:/app/data
+    volumes: *backend-volumes
+    # Wait for the backend to finish database initialisation
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - maestro-network
     environment:
-      - TZ=${TZ:-UTC}
-      - LOG_LEVEL=${LOG_LEVEL:-ERROR}
+      TZ: ${TZ:-UTC}
+      LOG_LEVEL: ${LOG_LEVEL:-ERROR}
       # PostgreSQL connection - same as backend
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-maestro_user}:${POSTGRES_PASSWORD:-maestro_password}@${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-maestro_db}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ['${DOC_PROCESSOR_GPU_DEVICE:-0}']  
-              capabilities: [gpu]
+      <<: *database-url
+    restart: unless-stopped
+    logging: *default-logging
 
   # CLI service for document ingestion and management
   cli:
@@ -144,36 +186,30 @@ services:
     working_dir: /app
     volumes:
       - maestro-data:/app/ai_researcher/data
-      - ./maestro_model_cache:/root/.cache/huggingface
-      - ./maestro_datalab_cache:/root/.cache/datalab
+      - ./maestro_model_cache:/home/app/.cache/huggingface
+      - ./maestro_datalab_cache:/home/app/.cache/datalab
       - ./reports:/app/reports
       - ./maestro_backend/data:/app/data
       # Mount a directory for bulk PDF ingestion
       - ./pdfs:/app/pdfs  # Read-write mount for PDF files (allows deletion after processing)
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - maestro-network
     environment:
-      - TZ=${TZ:-UTC}
-      - LOG_LEVEL=${LOG_LEVEL:-ERROR}
+      TZ: ${TZ:-UTC}
+      LOG_LEVEL: ${LOG_LEVEL:-ERROR}
       # PostgreSQL connection - same as backend
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-maestro_user}:${POSTGRES_PASSWORD:-maestro_password}@${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-maestro_db}
+      <<: *database-url
       # Performance settings from .env (optional, with defaults)
-      - TRANSFORMERS_VERBOSITY=${TRANSFORMERS_VERBOSITY:-error}
-      - TOKENIZERS_PARALLELISM=${TOKENIZERS_PARALLELISM:-false}
-      - TF_CPP_MIN_LOG_LEVEL=${TF_CPP_MIN_LOG_LEVEL:-3}
-      - PYTHONWARNINGS=${PYTHONWARNINGS:-ignore}
+      TRANSFORMERS_VERBOSITY: ${TRANSFORMERS_VERBOSITY:-error}
+      TOKENIZERS_PARALLELISM: ${TOKENIZERS_PARALLELISM:-false}
+      TF_CPP_MIN_LOG_LEVEL: ${TF_CPP_MIN_LOG_LEVEL:-3}
+      PYTHONWARNINGS: ${PYTHONWARNINGS:-ignore}
+    logging: *default-logging
     profiles:
       - cli  # This service only runs when explicitly requested
-    # GPU support for CLI operations (embedding, etc.)
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ['${CLI_GPU_DEVICE:-0}']  
-              capabilities: [gpu]
 
   # Optional: Add a service for local LLM if needed
   # local-llm:
@@ -184,14 +220,6 @@ services:
   #   ports:
   #     - "${LOCAL_LLM_HOST}:${LOCAL_LLM_PORT}:${LOCAL_LLM_INTERNAL_PORT}"
   #   restart: unless-stopped
-  #   # GPU support for local LLM - uncomment if needed
-  #   # deploy:
-  #   #   resources:
-  #   #     reservations:
-  #   #       devices:
-  #   #         - driver: nvidia
-  #   #           count: 1
-  #   #           capabilities: [gpu]
 
 volumes:
   postgres-data:
