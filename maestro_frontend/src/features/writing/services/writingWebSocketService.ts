@@ -25,9 +25,23 @@ export class WritingWebSocketService {
   private currentSessionId: string | null = null;
   private connectionKey: string | null = null;
   private messageQueue: WritingUpdate[] = [];
+  // Holds the store's status-update unsubscribe so it can be cleaned up before reconnecting
+  public currentWritingUnsubscribe: (() => void) | null = null;
 
   constructor() {
-    // Don't auto-connect on construction
+    // Don't auto-connect on construction. On logout / user switch the unified service closes
+    // every socket; drop our session state with it.
+    unifiedWebSocketService.onTeardown(() => {
+      this.currentWritingUnsubscribe?.();
+      this.currentWritingUnsubscribe = null;
+      this.currentSessionId = null;
+      this.connectionKey = null;
+      this.messageQueue = [];
+    });
+  }
+
+  public getCurrentSessionId(): string | null {
+    return this.currentSessionId;
   }
 
   public async connectToSession(sessionId: string) {

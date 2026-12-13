@@ -1,7 +1,6 @@
 import { create } from 'zustand'
 import * as writingApi from './api'
 import type { WritingSession, WritingSessionCreate, Draft, WritingMessage, Source } from './api'
-// import { missionWebSocket } from '../../services/websocket'
 import { ensureDate } from '../../utils/timezone'
 
 export type { Draft };
@@ -1144,24 +1143,21 @@ export const useWritingStore = create<WritingState>((set, get) => ({
       const { writingWebSocketService } = await import('./services/writingWebSocketService')
       
       // Check if already connected to this session
-      if ((writingWebSocketService as any)._currentSessionId === sessionId && 
+      if (writingWebSocketService.getCurrentSessionId() === sessionId && 
           writingWebSocketService.isConnected()) {
         // console.log('Already connected to session:', sessionId)
         return
       }
       
       // Clean up any existing subscription first
-      const existingUnsubscribe = (writingWebSocketService as any)._currentWritingUnsubscribe
+      const existingUnsubscribe = writingWebSocketService.currentWritingUnsubscribe
       if (existingUnsubscribe) {
         existingUnsubscribe()
-        ;(writingWebSocketService as any)._currentWritingUnsubscribe = null
+        writingWebSocketService.currentWritingUnsubscribe = null
       }
       
       // Connect to the writing session WebSocket
       await writingWebSocketService.connectToSession(sessionId)
-      
-      // Track current session to prevent duplicate connections
-      ;(writingWebSocketService as any)._currentSessionId = sessionId
       
       // Track processed message IDs to prevent duplicates
       const processedMessageIds = new Set<string>()
@@ -1341,7 +1337,7 @@ export const useWritingStore = create<WritingState>((set, get) => ({
       })
       
       // Store the unsubscribe function for cleanup
-      ;(writingWebSocketService as any)._currentWritingUnsubscribe = unsubscribe
+      writingWebSocketService.currentWritingUnsubscribe = unsubscribe
       
       // Check if connected
       if (writingWebSocketService.isConnected()) {
@@ -1358,14 +1354,11 @@ export const useWritingStore = create<WritingState>((set, get) => ({
     // Import and disconnect the writing WebSocket service
     import('./services/writingWebSocketService').then(({ writingWebSocketService }) => {
       // Clean up the subscription
-      const unsubscribe = (writingWebSocketService as any)._currentWritingUnsubscribe
+      const unsubscribe = writingWebSocketService.currentWritingUnsubscribe
       if (unsubscribe) {
         unsubscribe()
-        ;(writingWebSocketService as any)._currentWritingUnsubscribe = null
+        writingWebSocketService.currentWritingUnsubscribe = null
       }
-      
-      // Clear session tracking
-      ;(writingWebSocketService as any)._currentSessionId = null
       
       writingWebSocketService.disconnect()
     }).catch(console.error)
