@@ -17,7 +17,7 @@ After installation, access MAESTRO through your web browser:
 If you used the quick setup:
 
 - **Username**: `admin`
-- **Password**: `admin123`
+- **Password**: the `ADMIN_PASSWORD` value in your `.env` (generated randomly by `setup-env.sh`; printed once when it ran)
 
 ### Custom Credentials
 
@@ -40,7 +40,7 @@ grep ADMIN_PASSWORD .env
 1. Click the **Settings** icon (gear) in the top-right
 2. Navigate to **Profile** tab
 3. Under "Change Password":
-      - Enter current password (`admin123`)
+      - Enter current password (your `ADMIN_PASSWORD`)
       - Enter new strong password
       - Confirm new password
 4. Click **"Change Password"** button

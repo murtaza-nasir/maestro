@@ -1,0 +1,28 @@
+# Dependencies for running the test suite and CI (no torch / FlagEmbedding /
+# marker-pdf: tests that need them skip themselves via pytest.importorskip).
+#   pip install -r requirements-dev.txt
+pytest>=8
+pytest-asyncio>=0.23
+pytest-mock>=3.12
+
+# Light runtime dependencies the tests import
+pydantic>=2,<3
+python-dotenv
+requests
+httpx
+typer
+rich
+numpy
+python-docx
+markdown
+pypandoc
+tqdm
+aiofiles
+psutil
+pytz
+openai>=1.40
+sqlalchemy>=2.0,<2.1
+alembic
+tavily-python
+beautifulsoup4
+html2text

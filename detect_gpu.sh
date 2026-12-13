@@ -16,17 +16,23 @@ detect_gpu() {
     fi
     
     # Check for NVIDIA GPU on Linux/Windows
-    if command -v nvidia-smi &> /dev/null; then
-        # Check if nvidia-container-toolkit is installed
-        if docker run --rm --gpus all nvidia/cuda:12.9.1-base-ubuntu24.04 nvidia-smi &> /dev/null 2>&1; then
+    if command -v nvidia-smi &> /dev/null && nvidia-smi -L &> /dev/null; then
+        # Is the NVIDIA container runtime (nvidia-container-toolkit) registered with Docker?
+        # `docker info` answers instantly; no image has to be pulled to find out.
+        if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -qi nvidia; then
             echo "nvidia"
             return
         fi
-        # NVIDIA GPU detected but Docker runtime not available
-        if nvidia-smi &> /dev/null; then
-            echo "nvidia_no_docker"
+        # Fallback for CDI-style setups that do not list an "nvidia" runtime: only
+        # probe if a CUDA image is already present locally (never pull one just to detect).
+        if docker image inspect nvidia/cuda:12.9.1-base-ubuntu24.04 &> /dev/null \
+            && docker run --rm --gpus all nvidia/cuda:12.9.1-base-ubuntu24.04 nvidia-smi &> /dev/null; then
+            echo "nvidia"
             return
         fi
+        # NVIDIA GPU detected but Docker cannot use it
+        echo "nvidia_no_docker"
+        return
     fi
     
     # Check for AMD GPU with ROCm support
@@ -53,3 +59,18 @@ detect_gpu() {
 # Export the result
 GPU_SUPPORT=$(detect_gpu)
 echo "GPU_SUPPORT=$GPU_SUPPORT"
+
+# Print the docker compose "-f" arguments matching a GPU_SUPPORT value (default: $GPU_SUPPORT).
+# Values: nvidia | mac | cpu | cpu_forced | nvidia_no_docker | amd_rocm | amd_detected
+# Only "nvidia" gets the GPU override; every other value (including cpu_forced
+# and nvidia_no_docker, which are CPU runs on purpose) uses the CPU file.
+get_compose_files() {
+    case "${1:-$GPU_SUPPORT}" in
+        nvidia)
+            echo "-f docker-compose.yml -f docker-compose.gpu.yml"
+            ;;
+        *)
+            echo "-f docker-compose.cpu.yml"
+            ;;
+    esac
+}

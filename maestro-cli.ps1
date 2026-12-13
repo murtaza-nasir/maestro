@@ -119,25 +119,25 @@ function Start-BackendIfNeeded {
     $backendStatus = Invoke-Expression "$composeCmd ps backend 2>`$null" | Select-String "Up"
     if (-not $backendStatus) {
         Write-Info "Starting backend service..."
-        Invoke-Expression "$composeCmd up -d backend"
-        Start-Sleep -Seconds 5
+        Invoke-Expression "$composeCmd up -d --wait backend"
     }
 }
 
-# Function to detect which compose file to use
+# Function to detect which compose files to use (same choice as start.sh):
+# CPU file when CPU mode is forced or no usable NVIDIA GPU is found, otherwise
+# the base file plus the GPU override.
 function Get-ComposeCommand {
-    # Check if running on Windows and if CPU compose file exists
-    if ((Test-Path "docker-compose.cpu.yml") -and $env:FORCE_CPU_MODE -eq "true") {
-        return "docker compose -f docker-compose.cpu.yml"
+    $forceCpu = $env:FORCE_CPU_MODE -eq "true"
+    if (-not $forceCpu -and (Test-Path ".env") -and (Get-Content ".env" | Select-String "^FORCE_CPU_MODE=true")) {
+        $forceCpu = $true
     }
-    # Check if user explicitly wants CPU mode
-    elseif ((Test-Path ".env") -and (Get-Content ".env" | Select-String "FORCE_CPU_MODE=true")) {
-        if (Test-Path "docker-compose.cpu.yml") {
-            return "docker compose -f docker-compose.cpu.yml"
+    if (-not $forceCpu -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+        $runtimes = docker info --format '{{json .Runtimes}}' 2>$null
+        if ($runtimes -match "nvidia") {
+            return "docker compose -f docker-compose.yml -f docker-compose.gpu.yml"
         }
     }
-    # Default to regular compose
-    return "docker compose"
+    return "docker compose -f docker-compose.cpu.yml"
 }
 
 # Function to run direct CLI command

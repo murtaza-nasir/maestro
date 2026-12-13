@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (compile + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install light dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Byte-compile the backend
+        run: python -m compileall -q maestro_backend
+
+      # Tests that need the full stack (torch, FlagEmbedding, marker, weasyprint)
+      # skip themselves via pytest.importorskip; this job only installs the light deps.
+      - name: Run tests
+        run: python -m pytest -q -rs
+
+  frontend:
+    name: Frontend (lint + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: maestro_frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      # The existing code base has ESLint errors (mostly no-explicit-any), so lint
+      # is reported but does not fail the build yet. Remove continue-on-error once clean.
+      - name: Lint
+        run: npm run lint
+        continue-on-error: true
+
+      - name: Build
+        run: npm run build
+
+  compose:
+    name: Docker Compose config
+    runs-on: ubuntu-latest
+    env:
+      # Required by docker-compose.yml (no defaults); dummy values are enough for validation
+      JWT_SECRET_KEY: ci-dummy-secret
+      ADMIN_PASSWORD: ci-dummy-password
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate base + GPU override
+        run: docker compose -f docker-compose.yml -f docker-compose.gpu.yml config -q
+
+      - name: Validate base file alone
+        run: docker compose -f docker-compose.yml config -q
+
+      - name: Validate CPU file
+        run: docker compose -f docker-compose.cpu.yml config -q
+
+      - name: Shell syntax check
+        run: |
+          for f in *.sh maestro_backend/*.sh; do bash -n "$f"; done

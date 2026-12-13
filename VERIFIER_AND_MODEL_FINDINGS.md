@@ -21,7 +21,7 @@ The script `evaluation/verifier_verification.py` was used to run these evaluatio
 
 **Verifier Model Candidate Performance (New Combined Score):**
 
-![Heatmap of verifier model performance metrics](./heatmap_performance_metrics.png)
+![Heatmap of verifier model performance metrics](./images/heatmap_performance_metrics.png)
 
 *Table generated based on the G-mean of positive_class_gmean, negative_class_gmean, and pearson_correlation.*
 
@@ -63,7 +63,7 @@ The "aggregated" scores in the results table are the sum of the scores of all th
 
 The following table summarizes the performance of various LLMs in the note generation and writing synthesis tasks, as assessed by our three-member verifier panel. Scores are in percent, the higher the better. The "aggregated" column shows the verifier panel's combined score.
 
-![Heatmap of LLM performance](./heatmap_all_categories.png)
+![Heatmap of LLM performance](./images/heatmap_all_categories.png)
 
 *Note: "aggregated" scores are based on the combination of the scores of the three verifier models. "Overall" scores are a 50-50 weighted average of the models performance in the "note" generation and "writing" synthesis stages.*
 

@@ -1,3 +1,9 @@
+import pytest
+
+# Importing ai_researcher.agentic_layer pulls in the full backend stack (torch),
+# which is installed in the Docker image but not in the light dev/CI environment.
+pytest.importorskip("torch", minversion="2.0")  # minversion: tests/runtime_stubs.py stubs have no __version__
+
 import unittest
 import sys
 import os

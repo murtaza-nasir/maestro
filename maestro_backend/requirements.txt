@@ -1,34 +1,47 @@
+# Human-edited INPUT list. The Docker image installs the fully resolved,
+# pinned set from requirements.lock instead. Keep lower bounds here on the
+# libraries the app code depends on directly; add or bump a package here, then
+# regenerate the lock (from maestro_backend/, with uv installed):
+#   uv pip compile requirements.txt --universal --python-version 3.12 \
+#       --exclude-newer <YYYY-MM-DD> -o requirements.lock
+# --exclude-newer keeps torch on the CUDA 12.x wheels that match the 12.9 base
+# image / 575 drivers; newer torch releases on PyPI ship CUDA 13 wheels.
+
 # Backend Server
-fastapi
-uvicorn[standard]
-sqlalchemy
+fastapi>=0.115
+uvicorn[standard]>=0.30
+# <2.1: SQLAlchemy 2.1 maps a bare postgresql:// URL to psycopg3, but we ship psycopg2.
+sqlalchemy>=2.0,<2.1
+alembic
 psycopg2-binary
 asyncpg
 bcrypt==4.1.3
-passlib
+# passlib 1.7.4 is unmaintained: it breaks with bcrypt>=5 and logs a harmless
+# warning with bcrypt 4.1.x. Keep the bcrypt + passlib pair pinned together.
+passlib==1.7.4
 python-jose[cryptography]
 python-multipart
 
 # LLM Interaction
-openai
+openai>=1.40
 python-dotenv
 requests
 httpx
 
 # Agentic Layer & Schemas
-pydantic
+pydantic>=2,<3
 
 # PDF Processing & Metadata
 pymupdf
 pymupdf4llm
-marker-pdf
-weasyprint
+marker-pdf>=1.10
+weasyprint>=62
 python-docx
 
 # Embeddings & Vector Store
-FlagEmbedding
+FlagEmbedding>=1.3
 # chromadb - removed, using PostgreSQL pgvector instead
-torch
+torch>=2.4
 torchvision
 torchaudio
 numpy
@@ -38,6 +51,8 @@ tqdm
 markdown
 aiofiles
 tavily-python
+# NOTE: newspaper3k is unmaintained (last release 2020); consider replacing it
+# with newspaper4k or trafilatura in a follow-up.
 newspaper3k
 lxml[html_clean]
 lxml_html_clean
