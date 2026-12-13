@@ -90,6 +90,11 @@ ENV PATH="/opt/venv/bin:$PATH"
 # model cache at /home/app/.cache/huggingface).
 ENV HOME=/home/app
 ENV HF_HOME=/home/app/.cache/huggingface
+# marker downloads a font on first use into site-packages/static by default, which the
+# non-root app user cannot write; keep it in the persistent datalab cache instead.
+# (FONT_PATH must be set too: marker computes its default from the class-level FONT_DIR.)
+ENV FONT_DIR=/home/app/.cache/datalab/fonts \
+    FONT_PATH=/home/app/.cache/datalab/fonts/GoNotoCurrent-Regular.ttf
 ENV PYTHONPATH=/app
 
 # Pre-create the mount points owned by the app user so fresh named volumes and
