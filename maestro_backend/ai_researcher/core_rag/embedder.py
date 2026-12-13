@@ -175,91 +175,102 @@ class TextEmbedder:
         if not chunks:
             return []
 
-        with self._model_lock:  # Ensure thread-safe access to the model
-            all_texts = [chunk["text"] for chunk in chunks]
-            num_chunks = len(all_texts)
-            logger.debug(f"Generating embeddings for {num_chunks} chunks in batches of {self.batch_size}...")
+        all_texts = [chunk["text"] for chunk in chunks]
+        num_chunks = len(all_texts)
+        logger.debug(f"Generating embeddings for {num_chunks} chunks in batches of {self.batch_size}...")
 
-            # Store results temporarily
-            dense_embeddings = []
-            sparse_embeddings = [] # Using list of dicts for sparse representation
+        # Store results temporarily
+        dense_embeddings = []
+        sparse_embeddings = [] # Using list of dicts for sparse representation
 
-            # Pre-embedding memory check
-            if self.enable_memory_management:
+        # Pre-embedding memory check
+        if self.enable_memory_management:
+            with self._model_lock:
                 initial_usage = self._get_gpu_memory_usage()
-                logger.debug(f"GPU memory before embedding: {initial_usage:.1%}")
+            logger.debug(f"GPU memory before embedding: {initial_usage:.1%}")
 
-            for i in tqdm(range(0, num_chunks, self.batch_size), desc="Embedding Chunks"):
-                batch_texts = all_texts[i : i + self.batch_size]
+        for i in tqdm(range(0, num_chunks, self.batch_size), desc="Embedding Chunks"):
+            batch_texts = all_texts[i : i + self.batch_size]
 
+            # The model lock is held per batch (not per document) so query embeddings
+            # aren't stalled behind a long ingestion. A failed batch is retried once and
+            # then raised: zero vectors would mark the document processed but unfindable.
+            last_error = None
+            for attempt in range(2):
                 try:
-                    # Memory check before each batch
-                    if self.enable_memory_management and i > 0:
-                        current_usage = self._get_gpu_memory_usage()
-                        if current_usage > self._memory_cleanup_threshold:
-                            logger.debug(f"High GPU memory usage ({current_usage:.1%}) detected. Cleaning up...")
-                            self._cleanup_gpu_memory(force=True)
-
-                    # Generate embeddings using the BGE-M3 model
-                    # We need both dense and sparse (lexical_weights)
-                    outputs = self.model.encode(
-                        batch_texts,
-                        batch_size=len(batch_texts), # Pass current batch size
-                        max_length=self.max_length,
-                        return_dense=True,
-                        return_sparse=True,
-                        return_colbert_vecs=False # Not requested for now
-                    )
-
-                    # Ensure outputs are numpy arrays for consistency before converting
-                    batch_dense = np.array(outputs["dense_vecs"], dtype=np.float32)
-                    batch_sparse_dicts = outputs["lexical_weights"] # List of dictionaries
-
-                    dense_embeddings.extend(batch_dense.tolist()) # Store as lists
-                    sparse_embeddings.extend(batch_sparse_dicts)
-
-                    # Periodic cleanup during large batch processing
-                    if self.enable_memory_management and (i // self.batch_size) % 5 == 0:
-                        torch.cuda.empty_cache()
-
+                    with self._model_lock:  # Ensure thread-safe access to the model
+                        batch_dense, batch_sparse_dicts = self._encode_batch(batch_texts, i)
+                    break
                 except Exception as e:
-                    logger.debug(f"Error embedding batch starting at index {i}: {e}")
-                    # Handle error: skip batch, add placeholders, or re-raise
-                    # Adding placeholders for now to maintain list length alignment
-                    # Attempt to get hidden size safely
-                    hidden_size = getattr(getattr(self.model, 'model', None), 'config', None).hidden_size if hasattr(self.model, 'model') else 1024 # Default fallback size
-                    error_placeholder_dense = [0.0] * hidden_size
-                    error_placeholder_sparse = {}
-                    dense_embeddings.extend([error_placeholder_dense] * len(batch_texts))
-                    sparse_embeddings.extend([error_placeholder_sparse] * len(batch_texts))
+                    last_error = e
+                    logger.warning(f"Error embedding batch starting at index {i} (attempt {attempt + 1}/2): {e}")
+                    if self.enable_memory_management:
+                        with self._model_lock:
+                            self._cleanup_gpu_memory(force=True)
+            else:
+                logger.error(f"Embedding batch starting at index {i} failed after retry: {last_error}", exc_info=last_error)
+                raise RuntimeError(f"Embedding failed for batch starting at chunk {i}: {last_error}") from last_error
 
-            # Final memory cleanup
-            if self.enable_memory_management:
+            dense_embeddings.extend(batch_dense.tolist()) # Store as lists
+            sparse_embeddings.extend(batch_sparse_dicts)
+
+        # Final memory cleanup
+        if self.enable_memory_management:
+            with self._model_lock:
                 self._cleanup_gpu_memory()
 
-            # Check if the number of embeddings matches the number of chunks
-            if len(dense_embeddings) != num_chunks or len(sparse_embeddings) != num_chunks:
-                 logger.debug(f"Error: Mismatch between number of chunks ({num_chunks}) and generated embeddings ({len(dense_embeddings)} dense, {len(sparse_embeddings)} sparse).")
-                 # Handle this critical error, maybe return None or raise exception
-                 # For now, we'll proceed but this indicates a problem
-                 # Attempt to pad if lengths are mismatched (less ideal)
-                 hidden_size = getattr(getattr(self.model, 'model', None), 'config', None).hidden_size if hasattr(self.model, 'model') else 1024 # Default fallback size
-                 error_placeholder_dense = [0.0] * hidden_size
-                 error_placeholder_sparse = {}
-                 while len(dense_embeddings) < num_chunks: dense_embeddings.append(error_placeholder_dense)
-                 while len(sparse_embeddings) < num_chunks: sparse_embeddings.append(error_placeholder_sparse)
-                 dense_embeddings = dense_embeddings[:num_chunks]
-                 sparse_embeddings = sparse_embeddings[:num_chunks]
+        # Check if the number of embeddings matches the number of chunks
+        if len(dense_embeddings) != num_chunks or len(sparse_embeddings) != num_chunks:
+             logger.debug(f"Error: Mismatch between number of chunks ({num_chunks}) and generated embeddings ({len(dense_embeddings)} dense, {len(sparse_embeddings)} sparse).")
+             # Handle this critical error, maybe return None or raise exception
+             # For now, we'll proceed but this indicates a problem
+             # Attempt to pad if lengths are mismatched (less ideal)
+             hidden_size = getattr(getattr(self.model, 'model', None), 'config', None).hidden_size if hasattr(self.model, 'model') else 1024 # Default fallback size
+             error_placeholder_dense = [0.0] * hidden_size
+             error_placeholder_sparse = {}
+             while len(dense_embeddings) < num_chunks: dense_embeddings.append(error_placeholder_dense)
+             while len(sparse_embeddings) < num_chunks: sparse_embeddings.append(error_placeholder_sparse)
+             dense_embeddings = dense_embeddings[:num_chunks]
+             sparse_embeddings = sparse_embeddings[:num_chunks]
 
-            # Add embeddings back to the original chunk dictionaries
-            for i, chunk in enumerate(chunks):
-                chunk["embeddings"] = {
-                    "dense": dense_embeddings[i],
-                    "sparse": sparse_embeddings[i] # Store sparse as dict {token_id: weight}
-                }
+        # Add embeddings back to the original chunk dictionaries
+        for i, chunk in enumerate(chunks):
+            chunk["embeddings"] = {
+                "dense": dense_embeddings[i],
+                "sparse": sparse_embeddings[i] # Store sparse as dict {token_id: weight}
+            }
 
-            logger.debug("Finished generating embeddings.")
-            return chunks
+        logger.debug("Finished generating embeddings.")
+        return chunks
+
+    def _encode_batch(self, batch_texts: List[str], batch_start: int):
+        """Encodes one batch with the BGE-M3 model. Caller must hold self._model_lock."""
+        # Memory check before each batch
+        if self.enable_memory_management and batch_start > 0:
+            current_usage = self._get_gpu_memory_usage()
+            if current_usage > self._memory_cleanup_threshold:
+                logger.debug(f"High GPU memory usage ({current_usage:.1%}) detected. Cleaning up...")
+                self._cleanup_gpu_memory(force=True)
+
+        # Generate embeddings using the BGE-M3 model
+        # We need both dense and sparse (lexical_weights)
+        outputs = self.model.encode(
+            batch_texts,
+            batch_size=len(batch_texts), # Pass current batch size
+            max_length=self.max_length,
+            return_dense=True,
+            return_sparse=True,
+            return_colbert_vecs=False # Not requested for now
+        )
+
+        # Ensure outputs are numpy arrays for consistency before converting
+        batch_dense = np.array(outputs["dense_vecs"], dtype=np.float32)
+        batch_sparse_dicts = outputs["lexical_weights"] # List of dictionaries
+
+        # Periodic cleanup during large batch processing
+        if self.enable_memory_management and (batch_start // self.batch_size) % 5 == 0:
+            torch.cuda.empty_cache()
+        return batch_dense, batch_sparse_dicts
 
     def embed_query(self, query_text: str) -> Optional[Dict[str, Any]]:
         """
