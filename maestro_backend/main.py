@@ -23,12 +23,19 @@ app = FastAPI(
 
 # Configure CORS with environment variables
 def get_cors_origins():
-    """Get CORS allowed origins from environment variables."""
-    # Check if we should allow all origins (development mode with nginx proxy)
+    """Get CORS allowed origins from environment variables.
+
+    A wildcard is never used: CORS is configured with allow_credentials=True, and Starlette
+    answers a "*" origin list by reflecting whatever Origin the request carries, which would
+    let any website make authenticated requests with the user's cookies. When a wildcard is
+    requested we log a warning and fall back to the explicit list. The bundled nginx setup
+    serves the UI and the API from the same origin, so it does not need CORS at all.
+    """
+    # Wildcard requests (ALLOW_CORS_WILDCARD=true or CORS_ALLOWED_ORIGINS=*) are ignored
     allow_wildcard = os.getenv("ALLOW_CORS_WILDCARD", "false").lower() == "true"
     if allow_wildcard:
-        logger.info("CORS: Allowing all origins (wildcard mode)")
-        return ["*"]
+        logger.warning("CORS: ALLOW_CORS_WILDCARD=true is ignored (a wildcard combined with credentials "
+                       "would allow any site). List extra origins in CORS_ALLOWED_ORIGINS instead.")
     
     # Build default origins for backward compatibility
     default_origins = [
@@ -47,12 +54,11 @@ def get_cors_origins():
     
     # Get additional origins from environment variable
     cors_origins_env = os.getenv("CORS_ALLOWED_ORIGINS", "")
-    if cors_origins_env == "*":
-        logger.info("CORS: Allowing all origins via CORS_ALLOWED_ORIGINS=*")
-        return ["*"]
-    elif cors_origins_env:
-        # Split by comma and strip whitespace
-        additional_origins = [origin.strip() for origin in cors_origins_env.split(",") if origin.strip()]
+    additional_origins = [origin.strip() for origin in cors_origins_env.split(",") if origin.strip() and origin.strip() != "*"]
+    if "*" in [origin.strip() for origin in cors_origins_env.split(",")]:
+        logger.warning("CORS: CORS_ALLOWED_ORIGINS=* is ignored (a wildcard combined with credentials "
+                       "would allow any site). Using the explicit origin list.")
+    if additional_origins:
         # Combine with defaults, removing duplicates
         all_origins = list(set(default_origins + additional_origins))
         logger.info(f"CORS allowed origins configured: {all_origins}")
