@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { getAuthToken, getCsrfToken, notifyUnauthorized } from '../features/auth/authToken'
 
 // API configuration
 export const API_CONFIG = {
@@ -56,69 +57,9 @@ export const API_CONFIG = {
   },
 }
 
-// Helper function to get token from multiple sources
-const getAuthToken = (): string | null => {
-  // Try localStorage first
-  let token = localStorage.getItem('access_token')
-  
-  // Fallback to auth store if available
-  if (!token) {
-    try {
-      // Try to get from auth store if it's available
-      const authStore = (window as any).__AUTH_STORE__
-      if (authStore && authStore.getState) {
-        token = authStore.getState().accessToken
-      }
-    } catch (e) {
-      // Ignore errors accessing auth store
-    }
-  }
-  
-  // Fallback to cookies
-  if (!token) {
-    const cookies = document.cookie.split(';')
-    for (const cookie of cookies) {
-      const [name, value] = cookie.trim().split('=')
-      if (name === 'access_token') {
-        token = value
-        break
-      }
-    }
-  }
-  
-  return token
-}
-
-// Helper function to get CSRF token from cookies
-const getCsrfToken = (): string | null => {
-  // First, try to get from auth store
-  try {
-    const authStore = (window as any).__AUTH_STORE__
-    if (authStore && authStore.getState) {
-      const state = authStore.getState()
-      const token = state.csrfToken
-      if (token) {
-        // console.log('Found CSRF token in auth store:', token.substring(0, 10) + '...')
-        return token
-      }
-    }
-  } catch (e) {
-    console.warn('Error accessing auth store for CSRF token:', e)
-  }
-
-  // Fallback to reading from cookie
-  const cookies = document.cookie.split(';')
-  for (const cookie of cookies) {
-    const [name, value] = cookie.trim().split('=')
-    if (name === 'csrf_token') {
-      // console.log('Found CSRF token in cookie:', value.substring(0, 10) + '...')
-      return value
-    }
-  }
-  
-  console.warn('No CSRF token found in auth store or cookies')
-  return null
-}
+// Token handling lives in one place: the access token is in memory only (the HttpOnly cookie
+// authenticates after a reload) and the CSRF token comes from the login response or cookie.
+export { getAuthToken } from '../features/auth/authToken'
 
 // Create axios instance with automatic token handling
 export const apiClient = axios.create({
@@ -132,13 +73,10 @@ export const apiClient = axios.create({
 // Request interceptor to add Authorization and CSRF headers
 apiClient.interceptors.request.use(
   (config) => {
-    // Add Authorization header
+    // Add Authorization header when a token is held in memory; otherwise the HttpOnly cookie authenticates
     const token = getAuthToken()
     if (token) {
       config.headers.Authorization = `Bearer ${token}`
-      // console.log(`Adding Authorization header to ${config.method?.toUpperCase()} ${config.url}`)
-    } else {
-      console.log(`No token found for ${config.method?.toUpperCase()} ${config.url}`)
     }
 
     // Add CSRF token for state-changing methods
@@ -178,18 +116,12 @@ apiClient.interceptors.response.use(
       const isExternalApi = url.startsWith('http://') || url.startsWith('https://')
 
       if (!isSettingsEndpoint && !isExternalApi) {
-        console.log('Authentication error detected, clearing stored tokens')
-        // Clear stored tokens on 401 errors
-        localStorage.removeItem('access_token')
-
-        // Clear auth store if available
+        console.log('Authentication error detected, logging out')
+        // Clear the auth store (registered by features/auth/store.ts)
         try {
-          const authStore = (window as any).__AUTH_STORE__
-          if (authStore && authStore.getState && authStore.getState().logout) {
-            authStore.getState().logout()
-          }
+          notifyUnauthorized()
         } catch (e) {
-          // Ignore errors accessing auth store
+          // Ignore errors from the logout handler
         }
 
         // Redirect to login if not already there

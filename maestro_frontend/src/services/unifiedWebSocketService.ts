@@ -3,7 +3,7 @@
  * Centralizes all WebSocket connections to prevent duplicates and manage connections efficiently
  */
 import React from 'react'
-import { useAuthStore } from '../features/auth/store'
+import { getAuthToken } from '../features/auth/authToken'
 
 interface WebSocketMessage {
   type: string
@@ -152,11 +152,8 @@ class UnifiedWebSocketService {
         connection.ws = null
       }
 
-      // Get authentication token
+      // Get authentication token (optional: the HttpOnly cookie authenticates when it is absent)
       const token = this.getAuthToken()
-      if (!token) {
-        throw new Error('No authentication token available')
-      }
 
       // Build WebSocket URL
       const wsUrl = this.buildWebSocketUrl(connection.config.endpoint, token)
@@ -492,37 +489,21 @@ class UnifiedWebSocketService {
   /**
    * Build WebSocket URL with authentication
    */
-  private buildWebSocketUrl(endpoint: string, token: string): string {
+  private buildWebSocketUrl(endpoint: string, token: string | null): string {
     let wsBaseUrl = import.meta.env.VITE_API_WS_URL
     if (!wsBaseUrl) {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       wsBaseUrl = `${protocol}//${window.location.host}`
     }
-    return `${wsBaseUrl}${endpoint}?token=${encodeURIComponent(token)}`
+    // Without an in-memory token the browser sends the HttpOnly cookie with the handshake
+    return token ? `${wsBaseUrl}${endpoint}?token=${encodeURIComponent(token)}` : `${wsBaseUrl}${endpoint}`
   }
 
   /**
-   * Get authentication token
+   * Get authentication token (in memory only; null after a page reload)
    */
   private getAuthToken(): string | null {
-    // Try auth store first
-    const authToken = useAuthStore.getState().getAccessToken()
-    if (authToken) return authToken
-
-    // Try cookies
-    const cookies = document.cookie.split(';')
-    for (const cookie of cookies) {
-      const [name, value] = cookie.trim().split('=')
-      if (name === 'access_token') {
-        return decodeURIComponent(value)
-      }
-    }
-
-    // Try localStorage
-    const localToken = localStorage.getItem('access_token')
-    if (localToken) return localToken
-
-    return null
+    return getAuthToken()
   }
 }
 
