@@ -11,7 +11,7 @@ import './MathMarkdown.css'
 // (GitHub-style allow-list) after rehype-raw. The schema keeps the classes remark-math puts on
 // math nodes; KaTeX runs after sanitizing, so its generated markup is not stripped.
 const mathClassNames = ['math-inline', 'math-display']
-export const markdownSanitizeSchema = {
+const markdownSanitizeSchema = {
   ...defaultSchema,
   attributes: {
     ...defaultSchema.attributes,
