@@ -5,10 +5,47 @@
 
 set -e
 
+# Usage: ./setup-env.sh [--auto]
+#   --auto  Non-interactive: localhost setup, port 80, random secrets. Used by
+#           start.sh when no .env exists yet. Never overwrites an existing .env.
+AUTO=false
+if [ "$1" = "--auto" ]; then
+    AUTO=true
+fi
+
+# Set KEY=value in .env without going through sed (passwords may contain any
+# character, including / & \ that would break a sed replacement).
+set_env() {
+    local key="$1" value="$2" tmp
+    tmp=$(mktemp)
+    V="$value" awk -v k="$key" 'index($0, k "=") == 1 { print k "=" ENVIRON["V"]; next } { print }' .env > "$tmp"
+    cat "$tmp" > .env
+    rm -f "$tmp"
+}
+
+# True if KEY is missing from .env or still holds one of the template placeholders
+is_placeholder() {
+    local value
+    value=$(awk -F= -v k="$1" 'index($0, k "=") == 1 { sub(/^[^=]*=/, ""); print; exit }' .env)
+    [ -z "$value" ] || [[ "$value" == CHANGE_THIS* ]] || [[ "$value" == GENERATE_A_RANDOM_KEY* ]]
+}
+
+gen_password() {
+    if command -v openssl &> /dev/null; then
+        openssl rand -base64 48 | tr -d "=+/\n" | cut -c1-"$1"
+    else
+        LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c "$1"
+    fi
+}
+
 echo "# MAESTRO - Environment Setup"
 echo "=================================="
 
 # Check if .env already exists
+if [ -f ".env" ] && [ "$AUTO" = "true" ]; then
+    echo ".env already exists - nothing to do."
+    exit 0
+fi
 if [ -f ".env" ]; then
     echo "⚠️  .env file already exists!"
     read -p "Do you want to overwrite it? (y/N): " -n 1 -r
@@ -50,7 +87,11 @@ echo "Choose setup mode:"
 echo "1) Simple (localhost only) - Recommended for most users"
 echo "2) Network (access from other devices)"
 echo "3) Custom domain (for reverse proxy setups)"
-read -p "Choice (1-3, default: 1): " setup_mode
+if [ "$AUTO" = "true" ]; then
+    setup_mode=1
+else
+    read -p "Choice (1-3, default: 1): " setup_mode
+fi
 setup_mode=${setup_mode:-1}
 
 case $setup_mode in
@@ -102,7 +143,9 @@ esac
 
 # Port configuration
 echo ""
-read -p "Port for MAESTRO (default: 80): " maestro_port
+if [ "$AUTO" != "true" ]; then
+    read -p "Port for MAESTRO (default: 80): " maestro_port
+fi
 maestro_port=${maestro_port:-80}
 sed "${SED_INPLACE[@]}" "s/MAESTRO_PORT=80/MAESTRO_PORT=$maestro_port/" .env
 
@@ -112,34 +155,35 @@ echo "🔐 Database Security Setup"
 echo "Choose how to set database passwords:"
 echo "1) Generate secure random passwords (recommended)"
 echo "2) Enter custom passwords"
-echo "3) Skip (use default - NOT RECOMMENDED for production)"
-read -p "Choice (1-3, default: 1): " pass_mode
+echo "3) Skip (keep the template database password - NOT RECOMMENDED; the admin password and JWT secret are still randomised)"
+if [ "$AUTO" = "true" ]; then
+    pass_mode=1
+else
+    read -p "Choice (1-3, default: 1): " pass_mode
+fi
 pass_mode=${pass_mode:-1}
 
 case $pass_mode in
     1)
         # Generate secure random passwords
-        if command -v openssl &> /dev/null; then
-            postgres_pass=$(openssl rand -base64 32 | tr -d "=+/" | cut -c1-25)
-            admin_pass=$(openssl rand -base64 16 | tr -d "=+/" | cut -c1-16)
-            jwt_secret=$(openssl rand -hex 32)
+        # An existing PostgreSQL volume was initialised with the old default
+        # password (the data directory keeps it), so a new random one would lock
+        # the backend out. Keep the default in that case.
+        if command -v docker &> /dev/null && docker volume ls -q 2>/dev/null | grep -q 'postgres-data$'; then
+            echo "⚠️  An existing PostgreSQL data volume was found - keeping the default"
+            echo "   POSTGRES_PASSWORD so it can still be opened. To rotate it, change the"
+            echo "   role password inside PostgreSQL first, then update .env."
+            postgres_pass="maestro_password"
         else
-            # Fallback to /dev/urandom if openssl not available
-            postgres_pass=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 25)
-            admin_pass=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16)
-            jwt_secret=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 64)
+            postgres_pass=$(gen_password 25)
         fi
-        
-        sed "${SED_INPLACE[@]}" "s/POSTGRES_PASSWORD=CHANGE_THIS_PASSWORD_IMMEDIATELY/POSTGRES_PASSWORD=$postgres_pass/" .env
-        sed "${SED_INPLACE[@]}" "s/ADMIN_PASSWORD=CHANGE_THIS_ADMIN_PASSWORD/ADMIN_PASSWORD=$admin_pass/" .env
-        sed "${SED_INPLACE[@]}" "s/JWT_SECRET_KEY=GENERATE_A_RANDOM_KEY_DO_NOT_USE_DEFAULT/JWT_SECRET_KEY=$jwt_secret/" .env
-        
+        admin_pass=$(gen_password 16)
+
+        set_env POSTGRES_PASSWORD "$postgres_pass"
+        set_env ADMIN_PASSWORD "$admin_pass"
+        admin_pass_generated=true
+
         echo "✅ Generated secure passwords"
-        echo ""
-        echo "⚠️  SAVE THESE CREDENTIALS:"
-        echo "   Admin Username: admin"
-        echo "   Admin Password: $admin_pass"
-        echo ""
         echo "   Database credentials are stored in .env"
         ;;
     2)
@@ -149,37 +193,47 @@ case $pass_mode in
         read -sp "Confirm PostgreSQL password: " postgres_pass_confirm
         echo
         if [ "$postgres_pass" != "$postgres_pass_confirm" ]; then
-            echo "❌ Passwords don't match. Using defaults."
-        else
-            sed "${SED_INPLACE[@]}" "s/POSTGRES_PASSWORD=CHANGE_THIS_PASSWORD_IMMEDIATELY/POSTGRES_PASSWORD=$postgres_pass/" .env
+            echo "❌ Passwords don't match. Generating a random database password instead."
+            postgres_pass=$(gen_password 25)
         fi
+        set_env POSTGRES_PASSWORD "$postgres_pass"
         
         read -sp "Enter Admin password: " admin_pass
         echo
         read -sp "Confirm Admin password: " admin_pass_confirm
         echo
         if [ "$admin_pass" != "$admin_pass_confirm" ]; then
-            echo "❌ Passwords don't match. Using defaults."
-        else
-            sed "${SED_INPLACE[@]}" "s/ADMIN_PASSWORD=CHANGE_THIS_ADMIN_PASSWORD/ADMIN_PASSWORD=$admin_pass/" .env
+            echo "❌ Passwords don't match. Generating a random admin password instead."
+            admin_pass=$(gen_password 16)
+            admin_pass_generated=true
         fi
-        
-        # Generate JWT secret
-        if command -v openssl &> /dev/null; then
-            jwt_secret=$(openssl rand -hex 32)
-        else
-            jwt_secret=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 64)
-        fi
-        sed "${SED_INPLACE[@]}" "s/JWT_SECRET_KEY=GENERATE_A_RANDOM_KEY_DO_NOT_USE_DEFAULT/JWT_SECRET_KEY=$jwt_secret/" .env
-        
+        set_env ADMIN_PASSWORD "$admin_pass"
+
         echo "✅ Custom passwords set"
         ;;
     *)
-        echo "⚠️  WARNING: Using default passwords is insecure!"
-        echo "   Please change them in .env before deploying to production"
-        admin_pass="admin123"  # Keep for display later
+        echo "⚠️  WARNING: the database password stays at the template value."
+        echo "   Please change POSTGRES_PASSWORD in .env before deploying to production"
         ;;
 esac
+
+# JWT secret and admin password have no defaults in docker-compose.yml, so make
+# sure they are always real random values, whatever was chosen above.
+if is_placeholder JWT_SECRET_KEY; then
+    set_env JWT_SECRET_KEY "$(gen_password 64)"
+fi
+if is_placeholder ADMIN_PASSWORD; then
+    admin_pass=$(gen_password 16)
+    set_env ADMIN_PASSWORD "$admin_pass"
+    admin_pass_generated=true
+fi
+
+if [ "$admin_pass_generated" = "true" ]; then
+    echo ""
+    echo "⚠️  SAVE THESE CREDENTIALS (shown only once, also stored in .env):"
+    echo "   Admin Username: admin"
+    echo "   Admin Password: $admin_pass"
+fi
 
 # Timezone
 read -p "Timezone (default: America/Chicago): " timezone
@@ -207,20 +261,16 @@ else
     esac
 fi
 echo ""
-if [ "$pass_mode" != "3" ]; then
-    echo "Login credentials:"
-    echo "  Username: admin"
-    if [ -n "$admin_pass" ]; then
-        echo "  Password: [Set during setup - check above or .env file]"
-    fi
+echo "Login credentials:"
+echo "  Username: admin"
+if [ "$admin_pass_generated" = "true" ]; then
+    echo "  Password: $admin_pass"
 else
-    echo "Default login (CHANGE IMMEDIATELY):"
-    echo "  Username: admin"
-    echo "  Password: admin123"
+    echo "  Password: the one you entered above (also in .env as ADMIN_PASSWORD)"
 fi
 echo ""
-echo "Start MAESTRO with:"
-echo "  docker compose up -d"
+echo "Start MAESTRO with (detects your GPU automatically):"
+echo "  ./start.sh"
 echo ""
 echo "⚠️  IMPORTANT - First Run:"
 echo "  Initial startup takes 5-10 minutes to download AI models"

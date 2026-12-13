@@ -97,6 +97,14 @@ switch ($passMode) {
     "1" {
         # Generate secure random passwords
         $postgresPass = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 25 | ForEach-Object {[char]$_})
+        # An existing PostgreSQL volume was initialised with the old default
+        # password, so a new random one would lock the backend out. Keep the default.
+        if (Get-Command docker -ErrorAction SilentlyContinue) {
+            if (docker volume ls -q 2>$null | Select-String 'postgres-data$') {
+                Write-Host "WARNING: An existing PostgreSQL data volume was found - keeping the default POSTGRES_PASSWORD so it can still be opened." -ForegroundColor Yellow
+                $postgresPass = "maestro_password"
+            }
+        }
         $adminPass = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 16 | ForEach-Object {[char]$_})
         $jwtSecret = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 64 | ForEach-Object {[char]$_})
         
@@ -122,7 +130,7 @@ switch ($passMode) {
         $postgresPassConfirmPlain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($postgresPassConfirm))
         
         if ($postgresPassPlain -ne $postgresPassConfirmPlain) {
-            Write-Host "ERROR: Passwords don't match. Using defaults." -ForegroundColor Red
+            Write-Host "ERROR: Passwords don't match. Random passwords will be generated instead." -ForegroundColor Red
         } else {
             $adminPass = Read-Host "Enter admin password" -AsSecureString
             $adminPassPlain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($adminPass))
@@ -144,12 +152,32 @@ switch ($passMode) {
         }
     }
     "3" {
-        Write-Host "WARNING: Using default passwords - CHANGE THESE IN PRODUCTION!" -ForegroundColor Yellow
-        Write-Host "   Default admin login: admin / admin123" -ForegroundColor Yellow
+        Write-Host "WARNING: the database password stays at the template value - CHANGE IT IN PRODUCTION!" -ForegroundColor Yellow
+        Write-Host "   The admin password and JWT secret are still randomised below." -ForegroundColor Yellow
     }
     default {
-        Write-Host "Invalid choice. Using defaults." -ForegroundColor Red
+        Write-Host "Invalid choice. Random passwords will be generated instead." -ForegroundColor Red
     }
+}
+
+# JWT_SECRET_KEY and ADMIN_PASSWORD have no defaults in docker-compose.yml, so
+# make sure they are always real random values, whatever was chosen above.
+$envText = Get-Content .env -Raw
+if ($envText -match 'JWT_SECRET_KEY=GENERATE_A_RANDOM_KEY_DO_NOT_USE_DEFAULT') {
+    $jwtSecret = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 64 | ForEach-Object {[char]$_})
+    (Get-Content .env) -replace 'JWT_SECRET_KEY=GENERATE_A_RANDOM_KEY_DO_NOT_USE_DEFAULT', "JWT_SECRET_KEY=$jwtSecret" | Set-Content .env
+}
+if ($envText -match 'ADMIN_PASSWORD=CHANGE_THIS_ADMIN_PASSWORD') {
+    $adminPass = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 16 | ForEach-Object {[char]$_})
+    (Get-Content .env) -replace 'ADMIN_PASSWORD=CHANGE_THIS_ADMIN_PASSWORD', "ADMIN_PASSWORD=$adminPass" | Set-Content .env
+    Write-Host ""
+    Write-Host "SAVE THESE CREDENTIALS (shown only once, also stored in .env):" -ForegroundColor Yellow
+    Write-Host "   Admin Username: admin" -ForegroundColor Yellow
+    Write-Host "   Admin Password: $adminPass" -ForegroundColor Yellow
+}
+if ($passMode -eq "2" -and $envText -match 'POSTGRES_PASSWORD=CHANGE_THIS_PASSWORD_IMMEDIATELY') {
+    $postgresPass = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 25 | ForEach-Object {[char]$_})
+    (Get-Content .env) -replace 'POSTGRES_PASSWORD=CHANGE_THIS_PASSWORD_IMMEDIATELY', "POSTGRES_PASSWORD=$postgresPass" | Set-Content .env
 }
 
 # Timezone
@@ -237,16 +265,11 @@ if ($maestroPort -eq "80") {
     }
 }
 Write-Host ""
-if ($passMode -eq "3") {
-    Write-Host "Default login:" -ForegroundColor Cyan
-    Write-Host "  Username: admin"
-    Write-Host "  Password: admin123"
-} else {
-    Write-Host "Login credentials were displayed above" -ForegroundColor Cyan
-}
+Write-Host "Login credentials were displayed above (username: admin; the password is also stored in .env)" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "Start MAESTRO with:"
 Write-Host "  docker compose up -d" -ForegroundColor Cyan
+Write-Host "  (NVIDIA GPU: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d)" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "IMPORTANT - First Run:" -ForegroundColor Yellow
 Write-Host "  Initial startup takes 5-10 minutes to download AI models" -ForegroundColor Yellow
