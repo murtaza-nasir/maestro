@@ -1,15 +1,26 @@
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
-import { useEffect } from 'react'
-import { LoginPage, RegisterPage, PrivateRoute } from './features/auth/components'
-import { MainLayout } from './components/layout'
-import { UnifiedLayout } from './components/layout/UnifiedLayout'
-import { Dashboard } from './pages/Dashboard'
+import { lazy, Suspense, useEffect } from 'react'
+import { PrivateRoute } from './features/auth/components/PrivateRoute'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { useAuthStore } from './features/auth/store'
 import { ToastProvider } from './components/ui/toast'
 import { DocumentProvider } from './features/documents/context/DocumentContext'
 import { DocumentUploadProvider } from './features/documents/context/DocumentUploadContext'
 import { clearOldStorageData, logStorageUsage, initHybridStorage } from './utils/storageUtils'
 import { ThemeProvider } from './contexts/ThemeContext'
+
+// Route-level code splitting: each page is fetched on first navigation
+const LoginPage = lazy(() => import('./features/auth/components/LoginPage').then(m => ({ default: m.LoginPage })))
+const RegisterPage = lazy(() => import('./features/auth/components/RegisterPage').then(m => ({ default: m.RegisterPage })))
+const MainLayout = lazy(() => import('./components/layout/MainLayout').then(m => ({ default: m.MainLayout })))
+const UnifiedLayout = lazy(() => import('./components/layout/UnifiedLayout').then(m => ({ default: m.UnifiedLayout })))
+const Dashboard = lazy(() => import('./pages/Dashboard').then(m => ({ default: m.Dashboard })))
+
+const PageFallback = () => (
+  <div className="min-h-screen flex items-center justify-center bg-background text-sm text-muted-foreground">
+    Loading...
+  </div>
+)
 
 function App() {
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated)
@@ -41,6 +52,8 @@ function App() {
       <ToastProvider>
         <Router>
           <div className="App">
+          <ErrorBoundary>
+          <Suspense fallback={<PageFallback />}>
           <Routes>
           {/* Public routes */}
           <Route 
@@ -93,6 +106,8 @@ function App() {
             } 
           />
           </Routes>
+          </Suspense>
+          </ErrorBoundary>
           </div>
         </Router>
       </ToastProvider>
