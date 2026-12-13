@@ -215,11 +215,18 @@ AGENT_ROLE_MODEL_TYPE = {
     "research": "mid",
     "writing": "mid",
     "simplified_writing": "mid",  # Main writing agent uses medium model
+    "writing_planner": "mid",  # Outline/plan step of the writing flow
+    "writing_content_generator": "mid",  # Section drafting in the writing flow
     "reflection": "intelligent", 
     "messenger": "mid",
     "note_assignment": "fast", 
-    "query_preparation": "intelligent", 
+    "query_preparation": "fast",  # Short query rewrites don't need the intelligent tier
     "query_strategy": "fast",  # Router uses fast model
+    "router": "fast",  # Simple routing decisions
+    # Callers that request a tier directly (agent_mode="fast"/"intelligent") get that tier
+    "fast": "fast",
+    "mid": "mid",
+    "intelligent": "intelligent",
     "verifier": "verifier",
     "default": "mid" 
 }
@@ -256,6 +263,12 @@ AGENT_ROLE_MAX_TOKENS = {
     "research": int(os.getenv("RESEARCH_MAX_TOKENS", 4000)),
     "writing": int(os.getenv("WRITING_MAX_TOKENS", 8000)),
     "reflection": int(os.getenv("REFLECTION_MAX_TOKENS", 4000)),
+    "simplified_writing": int(os.getenv("SIMPLIFIED_WRITING_MAX_TOKENS", 8000)), # Main chat/writing agent (was capped by the 2048 default)
+    "writing_planner": int(os.getenv("WRITING_PLANNER_MAX_TOKENS", 8000)),
+    "writing_content_generator": int(os.getenv("WRITING_CONTENT_GENERATOR_MAX_TOKENS", 8000)),
+    "fast": int(os.getenv("FAST_MAX_TOKENS", 4000)),
+    "intelligent": int(os.getenv("INTELLIGENT_MAX_TOKENS", 8000)),
+    "router": int(os.getenv("ROUTER_MAX_TOKENS", 2000)),
     "messenger": int(os.getenv("MESSENGER_MAX_TOKENS", 2000)),
     "note_assignment": int(os.getenv("NOTE_ASSIGNMENT_MAX_TOKENS", 8192)), # Added role with higher limit
     "verifier": int(os.getenv("VERIFIER_MAX_TOKENS", 1000)), # Added verifier max tokens
@@ -274,6 +287,10 @@ AGENT_ROLE_TEMPERATURE = {
     "note_assignment": 0.2, # Very focused for assignment logic
     "query_strategy": 0.1, # Very deterministic for simple routing decisions
     "messenger": 0.7, # More conversational for chat
+    "simplified_writing": 0.6, # Same as writing
+    "writing_planner": 0.3, # Structured planning
+    "writing_content_generator": 0.6, # Same as writing
+    "router": 0.1, # Deterministic routing
     "query_preparation": 0.3, # Focused for query generation
     "verifier": 0.1 # Very focused for verification
 }
