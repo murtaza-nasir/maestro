@@ -2,6 +2,7 @@
 fastapi
 uvicorn[standard]
 sqlalchemy
+alembic
 psycopg2-binary
 asyncpg
 bcrypt==4.1.3
