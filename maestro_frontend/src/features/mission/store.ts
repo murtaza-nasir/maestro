@@ -3,6 +3,11 @@ import { apiClient } from '../../config/api'
 import { ensureDate } from '../../utils/timezone'
 import { missionDB } from '../../utils/storageUtils'
 
+// Upper bound for logs kept in memory per mission on the live-append path (matches the
+// 10000-log "load all" request in ResearchPanel). Older entries remain in IndexedDB / the backend.
+export const MAX_MISSION_LOGS = 10000
+const LOG_PERSIST_DELAY_MS = 1500
+
 export interface Note {
   note_id: string
   content: string
@@ -148,6 +153,63 @@ const loadMissionData = async (missionId: string): Promise<Mission | null> => {
     console.error('Failed to load mission data:', error)
     return null
   }
+}
+
+const normalizeLog = (log: Log): Log =>
+  log.timestamp instanceof Date ? log : { ...log, timestamp: ensureDate(log.timestamp) }
+
+const sortLogsByTime = (logs: Log[]): Log[] =>
+  logs.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())
+
+// Debounced, incremental IndexedDB persistence for mission logs.
+// `replace` holds a full snapshot (written with clear + put); `append` holds entries added since.
+interface PendingLogWrite {
+  replace: Log[] | null
+  append: Log[]
+  timer?: ReturnType<typeof setTimeout>
+}
+const pendingLogWrites = new Map<string, PendingLogWrite>()
+
+const queueLogPersist = (missionId: string, logs: Log[], replace: boolean) => {
+  let pending = pendingLogWrites.get(missionId)
+  if (!pending) {
+    pending = { replace: null, append: [] }
+    pendingLogWrites.set(missionId, pending)
+  }
+  if (replace) {
+    pending.replace = logs
+    pending.append = []
+  } else {
+    pending.append.push(...logs)
+  }
+  if (!pending.timer) {
+    pending.timer = setTimeout(() => flushLogWrites(missionId), LOG_PERSIST_DELAY_MS)
+  }
+}
+
+// Write pending logs now (all missions, or just one). Called on mission switch and page hide.
+export const flushLogWrites = (missionId?: string) => {
+  const ids = missionId ? [missionId] : Array.from(pendingLogWrites.keys())
+  ids.forEach((id) => {
+    const pending = pendingLogWrites.get(id)
+    if (!pending) return
+    if (pending.timer) clearTimeout(pending.timer)
+    pendingLogWrites.delete(id)
+
+    const write = pending.replace
+      ? missionDB.storeLogs(id, pending.append.length ? pending.replace.concat(pending.append) : pending.replace)
+      : missionDB.appendLogs(id, pending.append)
+    write.catch((error) => {
+      console.error('Failed to store logs in IndexedDB:', error)
+    })
+  })
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => flushLogWrites())
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushLogWrites()
+  })
 }
 
 export const useMissionStore = create<MissionState>((set, get) => ({
@@ -496,7 +558,7 @@ export const useMissionStore = create<MissionState>((set, get) => ({
   },
 
   setMissionLogs: (missionId: string, logs: Log[]) => {
-    const processedLogs = logs.map(l => ({ ...l, timestamp: ensureDate(l.timestamp) }))
+    const processedLogs = logs.map(normalizeLog)
     
     // Update state synchronously first to prevent race conditions
     set((state) => ({
@@ -506,23 +568,29 @@ export const useMissionStore = create<MissionState>((set, get) => ({
       },
     }))
     
-    // Store logs in IndexedDB asynchronously (non-blocking)
-    missionDB.storeLogs(missionId, processedLogs).catch((error) => {
-      console.error('Failed to store logs in IndexedDB:', error)
-    })
+    // Persist to IndexedDB (debounced, non-blocking)
+    queueLogPersist(missionId, processedLogs, true)
   },
 
   appendMissionLogs: (missionId: string, newLogs: Log[]) => {
-    const processedNewLogs = newLogs.map(l => ({ ...l, timestamp: ensureDate(l.timestamp) }))
+    if (newLogs.length === 0) return
+    const processedNewLogs = newLogs.map(normalizeLog)
+    // Keep the incoming batch ordered so the common case is a plain concat
+    sortLogsByTime(processedNewLogs)
     
     set((state) => {
       const existingLogs = state.missionLogs[missionId] || []
-      const combinedLogs = [...existingLogs, ...processedNewLogs]
-      
-      // Store combined logs in IndexedDB asynchronously
-      missionDB.storeLogs(missionId, combinedLogs).catch((error) => {
-        console.error('Failed to store logs in IndexedDB:', error)
-      })
+      const lastExisting = existingLogs[existingLogs.length - 1]
+      let combinedLogs: Log[]
+      if (!lastExisting || lastExisting.timestamp.getTime() <= processedNewLogs[0].timestamp.getTime()) {
+        combinedLogs = existingLogs.concat(processedNewLogs)
+      } else {
+        // Out-of-order arrival: merge and re-sort
+        combinedLogs = sortLogsByTime(existingLogs.concat(processedNewLogs))
+      }
+      if (combinedLogs.length > MAX_MISSION_LOGS) {
+        combinedLogs = combinedLogs.slice(combinedLogs.length - MAX_MISSION_LOGS)
+      }
       
       return {
         missionLogs: {
@@ -531,6 +599,9 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         },
       }
     })
+
+    // Only the new entries need to be written
+    queueLogPersist(missionId, processedNewLogs, false)
   },
 
   setMissionDraft: (missionId: string, draft: string) => {

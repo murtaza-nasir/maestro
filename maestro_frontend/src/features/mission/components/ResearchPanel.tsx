@@ -1,6 +1,7 @@
 import React, { useEffect, useCallback, useRef } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../../chat/store'
-import { useMissionStore } from '../store'
+import { useMissionStore, flushLogWrites, type Log } from '../store'
 import { ResearchTabs } from './ResearchTabs'
 import { Button } from '../../../components/ui/button'
 import { PanelHeader } from '../../../components/ui/PanelHeader'
@@ -14,11 +15,33 @@ import { ensureDate } from '../../../utils/timezone'
 import { FileSearch, MessageSquare, Play, Square, RotateCcw, FolderPlus, ExternalLink } from 'lucide-react'
 import { UnifiedResumeModal } from './UnifiedResumeModal'
 
+const EMPTY_LOGS: Log[] = []
+
 export const ResearchPanel: React.FC = () => {
-  const { activeChat } = useChatStore()
-  const { missions, startMission, stopMission, resumeMission, fetchMissionStatus, ensureMissionInStore, missionLogs, setMissionLogs, appendMissionLogs } = useMissionStore()
+  const activeChat = useChatStore((state) => state.activeChat)
+  const { missions, startMission, stopMission, resumeMission, fetchMissionStatus, ensureMissionInStore, setMissionLogs, appendMissionLogs } = useMissionStore(
+    useShallow((state) => ({
+      missions: state.missions,
+      startMission: state.startMission,
+      stopMission: state.stopMission,
+      resumeMission: state.resumeMission,
+      fetchMissionStatus: state.fetchMissionStatus,
+      ensureMissionInStore: state.ensureMissionInStore,
+      setMissionLogs: state.setMissionLogs,
+      appendMissionLogs: state.appendMissionLogs,
+    }))
+  )
+  // Only this mission's logs, so log updates for other missions don't re-render the panel
+  const currentLogs = useMissionStore((state) =>
+    activeChat?.missionId ? state.missionLogs[activeChat.missionId] || EMPTY_LOGS : EMPTY_LOGS
+  )
   const { addToast } = useToast()
   const previousMissionId = useRef<string | null>(null)
+  // Tracks the mission being viewed so late async responses for a previous mission are ignored
+  const latestMissionId = useRef<string | null>(null)
+  // Mission whose initial logs/document group finished loading (survives a cancelled effect run)
+  const loadedMissionId = useRef<string | null>(null)
+  latestMissionId.current = activeChat?.missionId ?? null
   const [hasMoreLogs, setHasMoreLogs] = React.useState(false)
   const [isLoadingMoreLogs, setIsLoadingMoreLogs] = React.useState(false)
   const [totalLogsCount, setTotalLogsCount] = React.useState(0)
@@ -48,10 +71,11 @@ export const ResearchPanel: React.FC = () => {
     if (!activeChat?.missionId) {
       return
     }
+    const missionId = activeChat.missionId
     
     try {
       // Fetch initial batch of logs with pagination support (1000 at a time)
-      const response = await apiClient.get(`/api/missions/${activeChat.missionId}/logs?skip=0&limit=1000`)
+      const response = await apiClient.get(`/api/missions/${missionId}/logs?skip=0&limit=1000`)
       if (response.data && response.data.logs) {
         const persistentLogs = response.data.logs.map((log: any) => ({
           ...log,
@@ -61,9 +85,11 @@ export const ResearchPanel: React.FC = () => {
         // Sort logs by timestamp (newest first, then reverse for chronological order)
         const sortedLogs = persistentLogs.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())
         
-        setMissionLogs(activeChat.missionId, sortedLogs)
+        // Logs are stored per mission, so this is safe even if the user has moved on
+        setMissionLogs(missionId, sortedLogs)
         
-        // Update pagination state
+        // Pagination state is a single slot: ignore late responses for a previous mission
+        if (latestMissionId.current !== missionId) return
         setHasMoreLogs(response.data.has_more || false)
         setTotalLogsCount(response.data.total || sortedLogs.length)
         
@@ -82,12 +108,12 @@ export const ResearchPanel: React.FC = () => {
       return
     }
     
+    const missionId = activeChat.missionId
     setIsLoadingMoreLogs(true)
     try {
-      const currentLogs = missionLogs[activeChat.missionId] || []
       const skip = currentLogs.length
       
-      const response = await apiClient.get(`/api/missions/${activeChat.missionId}/logs?skip=${skip}&limit=1000`)
+      const response = await apiClient.get(`/api/missions/${missionId}/logs?skip=${skip}&limit=1000`)
       if (response.data && response.data.logs) {
         const newLogs = response.data.logs.map((log: any) => ({
           ...log,
@@ -98,9 +124,10 @@ export const ResearchPanel: React.FC = () => {
         const sortedNewLogs = newLogs.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())
         
         // Append new logs to existing ones
-        appendMissionLogs(activeChat.missionId, sortedNewLogs)
+        appendMissionLogs(missionId, sortedNewLogs)
         
-        // Update pagination state
+        // Update pagination state (ignore late responses for a previous mission)
+        if (latestMissionId.current !== missionId) return
         setHasMoreLogs(response.data.has_more || false)
         setTotalLogsCount(response.data.total || (currentLogs.length + sortedNewLogs.length))
         
@@ -116,7 +143,7 @@ export const ResearchPanel: React.FC = () => {
     } finally {
       setIsLoadingMoreLogs(false)
     }
-  }, [activeChat?.missionId, hasMoreLogs, isLoadingMoreLogs, missionLogs, appendMissionLogs, addToast])
+  }, [activeChat?.missionId, hasMoreLogs, isLoadingMoreLogs, currentLogs, appendMissionLogs, addToast])
 
   // Load all logs function
   const loadAllLogs = useCallback(async () => {
@@ -124,10 +151,11 @@ export const ResearchPanel: React.FC = () => {
       return
     }
     
+    const missionId = activeChat.missionId
     setIsLoadingMoreLogs(true)
     try {
       // Fetch all remaining logs in one request
-      const response = await apiClient.get(`/api/missions/${activeChat.missionId}/logs?skip=0&limit=10000`)
+      const response = await apiClient.get(`/api/missions/${missionId}/logs?skip=0&limit=10000`)
       if (response.data && response.data.logs) {
         const allLogs = response.data.logs.map((log: any) => ({
           ...log,
@@ -138,9 +166,10 @@ export const ResearchPanel: React.FC = () => {
         const sortedAllLogs = allLogs.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())
         
         // Replace existing logs with all logs
-        setMissionLogs(activeChat.missionId, sortedAllLogs)
+        setMissionLogs(missionId, sortedAllLogs)
         
-        // Update pagination state
+        // Update pagination state (ignore late responses for a previous mission)
+        if (latestMissionId.current !== missionId) return
         setHasMoreLogs(false)
         setTotalLogsCount(response.data.total || sortedAllLogs.length)
       }
@@ -190,20 +219,33 @@ export const ResearchPanel: React.FC = () => {
     }
     
     if (activeChat?.missionId) {
+      const missionId = activeChat.missionId
+      // Set when the effect re-runs for another mission, so slow responses can't overwrite it
+      let cancelled = false
       const loadMission = async () => {
         try {
           // ensureMissionInStore already fetches status, so we don't need to call fetchMissionStatus
-          await ensureMissionInStore(activeChat.missionId!)
-          // Only fetch initial logs if mission changed
-          if (missionChanged) {
+          await ensureMissionInStore(missionId)
+          if (cancelled) return
+          // Only fetch initial logs once per mission
+          if (missionChanged || loadedMissionId.current !== missionId) {
             await fetchInitialLogs()
-            await fetchMissionDocumentGroup(activeChat.missionId!)
+            if (cancelled) return
+            await fetchMissionDocumentGroup(missionId)
+            if (cancelled) return
+            loadedMissionId.current = missionId
           }
         } catch (error) {
           console.error('Failed to load mission:', error)
         }
       }
       loadMission()
+
+      return () => {
+        cancelled = true
+        // Persist any debounced log writes for this mission before switching away
+        flushLogWrites(missionId)
+      }
     }
   }, [activeChat?.missionId, fetchInitialLogs]) // Added fetchInitialLogs dependency
 
@@ -312,6 +354,8 @@ export const ResearchPanel: React.FC = () => {
   const fetchMissionDocumentGroup = async (missionId: string) => {
     try {
       const response = await apiClient.get(`/api/missions/${missionId}/document-group`)
+      // The document group is a single slot: ignore late responses for a previous mission
+      if (latestMissionId.current !== missionId) return
       if (response.data?.has_document_group && response.data?.document_group) {
         setMissionDocumentGroup(response.data.document_group)
       } else {
@@ -319,6 +363,7 @@ export const ResearchPanel: React.FC = () => {
       }
     } catch (error) {
       console.error('Failed to fetch mission document group:', error)
+      if (latestMissionId.current !== missionId) return
       setMissionDocumentGroup(null)
     }
   }
@@ -404,7 +449,7 @@ export const ResearchPanel: React.FC = () => {
         subtitle={
           <MissionHeaderStats 
             missionId={activeChat?.missionId}
-            logs={activeChat?.missionId ? (missionLogs[activeChat.missionId] || []) : []} 
+            logs={currentLogs} 
             missionStatus={currentMission?.status} 
           />
         }

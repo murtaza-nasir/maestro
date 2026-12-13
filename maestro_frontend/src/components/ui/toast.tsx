@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useCallback } from 'react'
+import React, { createContext, useContext, useState, useCallback, useEffect } from 'react'
+import { TOAST_EVENT, type ToastEventDetail } from '../../utils/toastBus'
 import { X, AlertCircle, CheckCircle, Info, AlertTriangle } from 'lucide-react'
 
 interface Toast {
@@ -44,6 +45,13 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const removeToast = useCallback((id: string) => {
     setToasts(prev => prev.filter(toast => toast.id !== id))
   }, [])
+
+  // Toasts raised from non-React code (see utils/toastBus)
+  useEffect(() => {
+    const handler = (event: Event) => addToast((event as CustomEvent<ToastEventDetail>).detail)
+    window.addEventListener(TOAST_EVENT, handler)
+    return () => window.removeEventListener(TOAST_EVENT, handler)
+  }, [addToast])
 
   return (
     <ToastContext.Provider value={{ toasts, addToast, removeToast }}>
