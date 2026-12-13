@@ -1,10 +1,17 @@
 """
 Centralized WebSocket Manager for handling all WebSocket connections.
-Provides thread-safe connection management, message queuing, and deduplication.
+Provides thread-safe connection management and per-connection message queuing.
+
+Threading model: all connection state (the registries, the asyncio.Lock and the
+per-connection queues) belongs to the main (uvicorn) event loop. Missions run in
+worker threads with their own event loops; any public send_* call made from such
+a thread/loop is handed off to the main loop with run_coroutine_threadsafe, so
+asyncio primitives are never touched from a foreign loop.
 """
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from typing import Dict, Set, Optional, Any, List
@@ -15,6 +22,40 @@ import threading
 from fastapi import WebSocket, WebSocketDisconnect
 
 logger = logging.getLogger(__name__)
+
+# Seconds a single send may take before the client is considered dead
+SEND_TIMEOUT_SECONDS = float(os.getenv("WS_SEND_TIMEOUT_SECONDS", "10"))
+# Maximum number of undelivered messages buffered per connection
+CONNECTION_QUEUE_SIZE = int(os.getenv("WS_CONNECTION_QUEUE_SIZE", "1000"))
+
+
+async def _with_timeout(coro, timeout: float):
+    """
+    Like asyncio.wait_for, but never swallows a cancellation of the caller
+    (wait_for can on Python < 3.12 when the inner call finishes at the same moment).
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        raise asyncio.TimeoutError()
+    return task.result()
+
+
+def _log_future_exception(fut) -> None:
+    """Done-callback for fire-and-forget futures: log instead of losing exceptions."""
+    try:
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is not None:
+            logger.error(f"WebSocket send failed: {exc!r}")
+    except Exception:
+        pass
 
 
 @dataclass
@@ -27,26 +68,17 @@ class WebSocketConnection:
     session_id: Optional[str] = None  # For writing sessions
     mission_ids: Set[str] = field(default_factory=set)  # For research missions
     connected_at: datetime = field(default_factory=datetime.now)
-    last_ping: datetime = field(default_factory=datetime.now)
-    message_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    last_ping: datetime = field(default_factory=datetime.now)  # Last message received from the client
+    message_queue: Optional[asyncio.Queue] = None  # Outgoing messages, drained by sender_task
+    sender_task: Optional[asyncio.Task] = None
     is_alive: bool = True
-
-
-@dataclass
-class QueuedMessage:
-    """Represents a message queued for delivery."""
-    message_id: str
-    content: Dict[str, Any]
-    target_connections: List[str]
-    created_at: datetime = field(default_factory=datetime.now)
-    retry_count: int = 0
-    max_retries: int = 3
 
 
 class WebSocketManager:
     """
     Singleton WebSocket manager for centralized connection handling.
-    Thread-safe and handles message queuing, deduplication, and retry logic.
+    Each connection gets its own bounded queue and sender task, so one slow or
+    dead client cannot delay delivery to the others.
     """
     _instance = None
     _lock = threading.Lock()
@@ -68,13 +100,33 @@ class WebSocketManager:
         self._user_connections: Dict[str, Set[str]] = defaultdict(set)
         self._session_connections: Dict[str, Set[str]] = defaultdict(set)
         self._mission_subscriptions: Dict[str, Set[str]] = defaultdict(set)
-        self._message_cache: Dict[str, float] = {}  # For deduplication
-        self._message_queue: asyncio.Queue = asyncio.Queue()
         self._cleanup_task: Optional[asyncio.Task] = None
-        self._processor_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
-        
+        # The event loop that owns all connections (set at startup or on first connect)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
         logger.info("WebSocketManager initialized")
+
+    def set_main_loop(self, loop: Optional[asyncio.AbstractEventLoop] = None):
+        """Record the event loop that owns the WebSocket connections."""
+        if loop is None:
+            loop = asyncio.get_running_loop()
+        self._loop = loop
+
+    def _on_foreign_loop(self) -> bool:
+        """True when called from a thread/loop other than the one owning the connections."""
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return False
+        try:
+            return asyncio.get_running_loop() is not loop
+        except RuntimeError:
+            return True
+
+    def _handoff(self, coro) -> None:
+        """Schedule a coroutine on the owning loop without waiting for it."""
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        future.add_done_callback(_log_future_exception)
 
     async def connect(
         self,
@@ -87,6 +139,8 @@ class WebSocketManager:
         Register a new WebSocket connection.
         Returns the connection ID.
         """
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
         async with self._lock:
             # Check for existing connections and close duplicates
             if session_id and connection_type == 'writing':
@@ -106,22 +160,22 @@ class WebSocketManager:
                 user_id=user_id,
                 connection_id=connection_id,
                 connection_type=connection_type,
-                session_id=session_id
+                session_id=session_id,
+                message_queue=asyncio.Queue(maxsize=CONNECTION_QUEUE_SIZE)
             )
-            
+            connection.sender_task = asyncio.create_task(self._connection_sender(connection))
+
             # Store connection
             self._connections[connection_id] = connection
             self._user_connections[user_id].add(connection_id)
-            
+
             if session_id:
                 self._session_connections[session_id].add(connection_id)
-            
+
             # Start background tasks if not running
             if self._cleanup_task is None or self._cleanup_task.done():
                 self._cleanup_task = asyncio.create_task(self._cleanup_stale_connections())
-            if self._processor_task is None or self._processor_task.done():
-                self._processor_task = asyncio.create_task(self._process_message_queue())
-            
+
             logger.info(f"WebSocket connected: {connection_id} (user: {user_id}, type: {connection_type})")
             return connection_id
 
@@ -147,15 +201,30 @@ class WebSocketManager:
         # Remove from mission subscriptions
         for mission_id in list(connection.mission_ids):
             self._mission_subscriptions[mission_id].discard(connection_id)
-        
-        # Close WebSocket if still open
+            if not self._mission_subscriptions[mission_id]:
+                del self._mission_subscriptions[mission_id]
+        if not self._user_connections[connection.user_id]:
+            del self._user_connections[connection.user_id]
+        if connection.session_id and not self._session_connections[connection.session_id]:
+            del self._session_connections[connection.session_id]
+
+        # Remove connection before awaiting anything so no new messages are queued for it
+        del self._connections[connection_id]
+
+        # Stop its sender (unless we are being called from that sender)
+        if connection.sender_task and connection.sender_task is not asyncio.current_task():
+            connection.sender_task.cancel()
         try:
-            await connection.websocket.close()
+            connection.message_queue.put_nowait(None)  # Wakes the sender if it is idle
         except Exception:
             pass
-        
-        # Remove connection
-        del self._connections[connection_id]
+
+        # Close WebSocket if still open; never let a dead client hold the lock
+        try:
+            await _with_timeout(connection.websocket.close(), SEND_TIMEOUT_SECONDS)
+        except Exception:
+            pass
+
         logger.info(f"WebSocket disconnected: {connection_id}")
 
     async def subscribe_to_mission(self, connection_id: str, mission_id: str):
@@ -176,6 +245,9 @@ class WebSocketManager:
 
     async def send_to_user(self, user_id: str, message: Dict[str, Any]):
         """Send a message to all connections for a specific user."""
+        if self._on_foreign_loop():
+            self._handoff(self.send_to_user(user_id, message))
+            return
         message_id = str(uuid.uuid4())
         message['_msg_id'] = message_id
         
@@ -187,6 +259,9 @@ class WebSocketManager:
 
     async def send_to_session(self, session_id: str, message: Dict[str, Any]):
         """Send a message to all connections for a specific session."""
+        if self._on_foreign_loop():
+            self._handoff(self.send_to_session(session_id, message))
+            return
         message_id = str(uuid.uuid4())
         message['_msg_id'] = message_id
         
@@ -198,24 +273,30 @@ class WebSocketManager:
 
     async def send_to_mission(self, mission_id: str, message: Dict[str, Any]):
         """Send a message to all connections subscribed to a mission."""
+        if self._on_foreign_loop():
+            self._handoff(self.send_to_mission(mission_id, message))
+            return
         message_id = str(uuid.uuid4())
         message['_msg_id'] = message_id
         message['mission_id'] = mission_id  # Ensure mission_id is in message
-        
+
         message_type = message.get('type', 'unknown')
-        logger.info(f"WebSocketManager.send_to_mission called for mission {mission_id}, type: {message_type}")
-        
+        logger.debug(f"WebSocketManager.send_to_mission called for mission {mission_id}, type: {message_type}")
+
         async with self._lock:
             connection_ids = list(self._mission_subscriptions.get(mission_id, set()))
-        
+
         if connection_ids:
-            logger.info(f"Found {len(connection_ids)} subscribers for mission {mission_id}, queuing message type: {message_type}")
+            logger.debug(f"Found {len(connection_ids)} subscribers for mission {mission_id}, queuing message type: {message_type}")
             await self._queue_message(message, connection_ids)
         else:
-            logger.warning(f"No subscribers for mission {mission_id}, message type: {message_type} will not be sent")
+            logger.debug(f"No subscribers for mission {mission_id}, message type: {message_type} will not be sent")
 
     async def send_to_connection(self, connection_id: str, message: Dict[str, Any]):
         """Send a message to a specific connection."""
+        if self._on_foreign_loop():
+            self._handoff(self.send_to_connection(connection_id, message))
+            return
         message_id = str(uuid.uuid4())
         message['_msg_id'] = message_id
         
@@ -224,6 +305,9 @@ class WebSocketManager:
 
     async def broadcast(self, message: Dict[str, Any], connection_type: Optional[str] = None):
         """Broadcast a message to all connections or specific type."""
+        if self._on_foreign_loop():
+            self._handoff(self.broadcast(message, connection_type))
+            return
         message_id = str(uuid.uuid4())
         message['_msg_id'] = message_id
         
@@ -240,132 +324,91 @@ class WebSocketManager:
             await self._queue_message(message, connection_ids)
 
     async def _queue_message(self, message: Dict[str, Any], connection_ids: List[str]):
-        """Queue a message for delivery with deduplication."""
-        message_id = message.get('_msg_id', str(uuid.uuid4()))
+        """Serialize a message once and enqueue it on each target connection's queue."""
+        try:
+            message_text = json.dumps(message)
+        except (TypeError, ValueError) as e:
+            logger.error(f"Dropping WebSocket message that is not JSON serializable: {e}")
+            return
         
-        # Check for duplicate messages (within 1 second window)
-        cache_key = f"{json.dumps(message, sort_keys=True)}:{','.join(sorted(connection_ids))}"
-        current_time = time.time()
-        
-        if cache_key in self._message_cache:
-            if current_time - self._message_cache[cache_key] < 1.0:
-                logger.debug(f"Duplicate message detected, skipping: {message_id}")
-                return
-        
-        self._message_cache[cache_key] = current_time
-        
-        # Clean old cache entries
-        if len(self._message_cache) > 1000:
-            cutoff_time = current_time - 60
-            self._message_cache = {
-                k: v for k, v in self._message_cache.items()
-                if v > cutoff_time
-            }
-        
-        # Queue the message
-        queued_message = QueuedMessage(
-            message_id=message_id,
-            content=message,
-            target_connections=connection_ids
-        )
-        
-        await self._message_queue.put(queued_message)
+        for conn_id in connection_ids:
+            connection = self._connections.get(conn_id)
+            if connection is None or not connection.is_alive:
+                continue
+            self._enqueue(connection, message_text)
 
-    async def _process_message_queue(self):
-        """Background task to process queued messages."""
-        logger.info("WebSocketManager message queue processor started")
-        while True:
-            try:
-                # Get message from queue
-                queued_msg = await self._message_queue.get()
-                
-                message_type = queued_msg.content.get('type', 'unknown')
-                mission_id = queued_msg.content.get('mission_id', 'unknown')
-                logger.info(f"Processing queued message {queued_msg.message_id}, type: {message_type}, mission: {mission_id}, targets: {len(queued_msg.target_connections)}")
-                
-                # Send to all target connections
-                failed_connections = []
-                successful_sends = 0
-                for conn_id in queued_msg.target_connections:
-                    if conn_id not in self._connections:
-                        logger.warning(f"Connection {conn_id} not found in active connections")
-                        continue
-                    
-                    connection = self._connections[conn_id]
-                    if not connection.is_alive:
-                        logger.warning(f"Connection {conn_id} is not alive")
-                        failed_connections.append(conn_id)
-                        continue
-                    
-                    try:
-                        message_text = json.dumps(queued_msg.content)
-                        await connection.websocket.send_text(message_text)
-                        successful_sends += 1
-                        logger.info(f"Successfully sent {message_type} message to connection {conn_id} for mission {mission_id}")
-                    except Exception as e:
-                        logger.error(f"Failed to send message to {conn_id}: {e}")
-                        failed_connections.append(conn_id)
-                
-                if successful_sends > 0:
-                    logger.info(f"Message {queued_msg.message_id} sent to {successful_sends} connections")
-                else:
-                    logger.warning(f"Message {queued_msg.message_id} failed to send to any connections")
-                
-                # Retry failed messages
-                if failed_connections and queued_msg.retry_count < queued_msg.max_retries:
-                    queued_msg.retry_count += 1
-                    queued_msg.target_connections = failed_connections
-                    await asyncio.sleep(1)  # Wait before retry
-                    await self._message_queue.put(queued_msg)
-                
-                # Clean up dead connections
-                for conn_id in failed_connections:
-                    if queued_msg.retry_count >= queued_msg.max_retries:
-                        await self.disconnect(conn_id)
-                
-            except Exception as e:
-                logger.error(f"Error processing message queue: {e}")
-                await asyncio.sleep(1)
+    def _enqueue(self, connection: WebSocketConnection, message_text: str):
+        """Put a message on a connection's queue; a client that cannot keep up is dropped."""
+        try:
+            connection.message_queue.put_nowait(message_text)
+        except asyncio.QueueFull:
+            logger.warning(
+                f"WebSocket {connection.connection_id} has {CONNECTION_QUEUE_SIZE} undelivered messages; "
+                f"closing it (the client will reconnect and resync)"
+            )
+            connection.is_alive = False
+            asyncio.create_task(self.disconnect(connection.connection_id))
+
+    async def _connection_sender(self, connection: WebSocketConnection):
+        """Per-connection task: deliver queued messages in order, with a send timeout."""
+        try:
+            while connection.is_alive:
+                message_text = await connection.message_queue.get()
+                if message_text is None or not connection.is_alive:
+                    return
+                try:
+                    await _with_timeout(
+                        connection.websocket.send_text(message_text),
+                        SEND_TIMEOUT_SECONDS
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.info(f"Send to WebSocket {connection.connection_id} failed ({e!r}); disconnecting")
+                    connection.is_alive = False
+                    await self.disconnect(connection.connection_id)
+                    return
+        except asyncio.CancelledError:
+            pass
 
     async def _cleanup_stale_connections(self):
         """Background task to cleanup stale connections and send heartbeats."""
         while True:
             try:
                 await asyncio.sleep(30)  # Check every 30 seconds
-                
-                current_time = datetime.now()
-                stale_timeout = timedelta(minutes=5)
-                heartbeat_timeout = timedelta(seconds=45)
-                
-                # Send heartbeats to keep connections alive
-                async with self._lock:
-                    for conn_id, conn in list(self._connections.items()):
-                        time_since_ping = current_time - conn.last_ping
-                        if time_since_ping > heartbeat_timeout and conn.is_alive:
-                            try:
-                                await conn.websocket.send_json({
-                                    "type": "heartbeat",
-                                    "timestamp": current_time.isoformat()
-                                })
-                                conn.last_ping = current_time
-                                logger.debug(f"Sent heartbeat to {conn_id}")
-                            except Exception as e:
-                                logger.debug(f"Failed to send heartbeat to {conn_id}: {e}")
-                                conn.is_alive = False
-                
-                # Clean up stale connections
-                async with self._lock:
-                    stale_connections = [
-                        conn_id for conn_id, conn in self._connections.items()
-                        if current_time - conn.last_ping > stale_timeout or not conn.is_alive
-                    ]
-                
-                for conn_id in stale_connections:
-                    logger.info(f"Cleaning up stale connection: {conn_id}")
-                    await self.disconnect(conn_id)
-                
+                await self._cleanup_pass()
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.error(f"Error in cleanup task: {e}")
+
+    async def _cleanup_pass(self, now: Optional[datetime] = None):
+        """One heartbeat/stale-connection pass."""
+        current_time = now or datetime.now()
+        stale_timeout = timedelta(minutes=5)
+        heartbeat_timeout = timedelta(seconds=45)
+
+        # Snapshot under the lock; never await network I/O while holding it
+        async with self._lock:
+            connections = list(self._connections.values())
+
+        stale_connections = []
+        heartbeat_text = json.dumps({
+            "type": "heartbeat",
+            "timestamp": current_time.isoformat()
+        })
+        for conn in connections:
+            # last_ping only moves when the client talks to us (ping / heartbeat_ack)
+            time_since_ping = current_time - conn.last_ping
+            if not conn.is_alive or time_since_ping > stale_timeout:
+                stale_connections.append(conn.connection_id)
+            elif time_since_ping > heartbeat_timeout:
+                # Goes through the connection's own queue/sender, so it is bounded by the send timeout
+                self._enqueue(conn, heartbeat_text)
+
+        for conn_id in stale_connections:
+            logger.info(f"Cleaning up stale connection: {conn_id}")
+            await self.disconnect(conn_id)
 
     async def handle_ping(self, connection_id: str):
         """Update last ping time for a connection."""
@@ -400,10 +443,16 @@ class WebSocketManager:
             'unique_users': len(self._user_connections),
             'active_sessions': len(self._session_connections),
             'active_missions': len(self._mission_subscriptions),
-            'queued_messages': self._message_queue.qsize(),
-            'cache_size': len(self._message_cache)
+            'queued_messages': sum(
+                c.message_queue.qsize() for c in self._connections.values() if c.message_queue is not None
+            )
         }
 
 
 # Global instance
 websocket_manager = WebSocketManager()
+
+
+def get_websocket_manager() -> WebSocketManager:
+    """Return the global WebSocketManager instance."""
+    return websocket_manager
