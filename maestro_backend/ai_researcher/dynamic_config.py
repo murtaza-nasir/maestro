@@ -1,17 +1,41 @@
+import logging
 import os
+import sys
 from typing import Dict, Any, Optional
 
 from ai_researcher.user_context import get_user_settings
+
+logger = logging.getLogger(__name__)
+
+# The running app's context manager. Set it with register_context_manager() at startup;
+# otherwise it is discovered from api.missions (which creates the instance the app uses).
+_registered_context_manager: Optional[Any] = None
+
+
+def register_context_manager(context_manager: Any) -> None:
+    """Tells dynamic_config which context manager holds the live mission contexts."""
+    global _registered_context_manager
+    _registered_context_manager = context_manager
+
+
+def _get_context_manager() -> Optional[Any]:
+    """Returns the app's context manager, or None if it isn't available (yet)."""
+    if _registered_context_manager is not None:
+        return _registered_context_manager
+    # api.missions.initialize_ai_components() stores the live instance in its module global.
+    # Look it up only if the module is already loaded to avoid import cycles.
+    missions_module = sys.modules.get("api.missions")
+    if missions_module is not None:
+        return getattr(missions_module, "context_manager", None)
+    return None
+
 
 # --- Helper function to get mission-specific settings ---
 def _get_mission_settings(mission_id: Optional[str]) -> Optional[Dict[str, Any]]:
     if not mission_id:
         return None
     try:
-        # This is a bit of a hack to avoid circular imports with ContextManager
-        # In a real app, you might use a global context manager instance or dependency injection
-        from ai_researcher.agentic_layer.context_manager import get_global_context_manager
-        context_mgr = get_global_context_manager()
+        context_mgr = _get_context_manager()
         if context_mgr:
             mission_context = context_mgr.get_mission_context(mission_id)
             if mission_context and mission_context.metadata:
@@ -26,8 +50,8 @@ def _get_mission_settings(mission_id: Optional[str]) -> Optional[Dict[str, Any]]
                     return comprehensive["research_params"]
                 # 3. Fall back to mission_settings for backward compatibility
                 return mission_context.metadata.get("mission_settings")
-    except Exception:
-        pass # Fail silently if context manager isn't available
+    except Exception as e:
+        logger.warning(f"Could not read mission-specific settings for mission {mission_id}: {e}", exc_info=True)
     return None
 
 # --- Generic Setting Getter ---
@@ -482,7 +506,7 @@ def get_mid_model_name(mission_id: Optional[str] = None) -> str:
         
         if "mid" in advanced_models:
             mid_config = advanced_models["mid"]
-            print(f"[DEBUG] get_mid_model_name: mid config: {mid_config}")
+            print(f"[DEBUG] get_mid_model_name: mid config keys: {sorted(k for k in mid_config if 'key' not in k.lower())}")  # never print values: may hold an api_key
             model_name = mid_config.get("model_name")
             if model_name:
                 print(f"[DEBUG] Using mid model from user settings: {model_name}")
