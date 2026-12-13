@@ -65,6 +65,11 @@ async def get_all_missions(db: AsyncSession) -> List[models.Mission]:
     result = await db.execute(select(models.Mission))
     return result.scalars().all()
 
+async def get_missions_excluding_statuses(db: AsyncSession, statuses: List[str]) -> List[models.Mission]:
+    """Get all missions whose status is not in `statuses` (e.g. everything not finished)."""
+    result = await db.execute(select(models.Mission).where(models.Mission.status.notin_(statuses)))
+    return result.scalars().all()
+
 async def update_mission_status(
     db: AsyncSession,
     mission_id: str,

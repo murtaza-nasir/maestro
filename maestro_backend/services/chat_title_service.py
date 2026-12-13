@@ -2,6 +2,7 @@ import logging
 import re
 from typing import Optional
 from sqlalchemy.orm import Session
+from fastapi.concurrency import run_in_threadpool
 
 from ai_researcher.agentic_layer.model_dispatcher import ModelDispatcher
 from ai_researcher.dynamic_config import get_model_name
@@ -236,7 +237,7 @@ Title:"""
         """
         try:
             # First, get the current chat from the database
-            current_chat = crud.get_chat(db, chat_id, user_id)
+            current_chat = await run_in_threadpool(crud.get_chat, db, chat_id, user_id)
             if not current_chat:
                 logger.warning(f"Chat {chat_id} not found for user {user_id}, cannot update title.")
                 return False
@@ -250,7 +251,7 @@ Title:"""
             new_title = await self.generate_title(user_message, ai_response)
             
             # Update the title in the database
-            updated_chat = crud.update_chat_title(db, chat_id, user_id, new_title)
+            updated_chat = await run_in_threadpool(crud.update_chat_title, db, chat_id, user_id, new_title)
             
             if updated_chat:
                 logger.info(f"Updated chat {chat_id} title to: '{new_title}'")

@@ -414,6 +414,10 @@ def get_mission(db: Session, mission_id: str, user_id: int) -> Optional[Mission]
         and_(Mission.id == mission_id, Chat.user_id == user_id)
     ).first()
 
+def get_mission_by_id(db: Session, mission_id: str) -> Optional[Mission]:
+    """Get a mission by ID without an ownership check (internal use only)."""
+    return db.query(Mission).filter(Mission.id == mission_id).first()
+
 def get_chat_missions(db: Session, chat_id: str, user_id: int) -> List[Mission]:
     """Get all missions for a chat, ensuring the chat belongs to the user."""
     # First verify the chat belongs to the user
