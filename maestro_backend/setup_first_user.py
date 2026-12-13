@@ -10,7 +10,7 @@ sys.path.append('/app')
 
 from database.database import SessionLocal, engine
 from database.models import Base, User
-from auth.security import get_password_hash
+from auth.security import get_password_hash, is_default_admin_password
 from datetime import datetime
 
 def create_first_user():
@@ -34,6 +34,13 @@ def create_first_user():
             print(f"Admin user '{admin_username}' already exists.")
             return existing_user
         
+        if is_default_admin_password(admin_password):
+            print("WARNING: " + "!" * 60)
+            print("WARNING: the admin account is being created with a DEFAULT password.")
+            print("WARNING: Anyone who can reach this server can log in as admin.")
+            print("WARNING: Set ADMIN_PASSWORD in .env (run ./setup-env.sh) or change it after first login.")
+            print("WARNING: " + "!" * 60)
+
         # Create admin user
         hashed_password = get_password_hash(admin_password)
         admin_user = User(

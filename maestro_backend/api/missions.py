@@ -18,7 +18,7 @@ from api.schemas import (
     MissionContextResponse, MissionSettings, MissionSettingsResponse, MissionSettingsUpdate
 )
 from api.utils import process_execution_log_entry_for_frontend
-from auth.dependencies import get_current_user_from_cookie
+from auth.dependencies import get_current_user_from_cookie, OwnedMissionId
 from database.database import SessionLocal, get_db
 from database.async_database import get_async_db_session
 from database import crud, async_crud, models
@@ -449,6 +449,8 @@ async def create_mission(
 
         if not user_request or not chat_id:
             raise HTTPException(status_code=422, detail="Request and chat_id are required.")
+        if not crud.get_chat(db, chat_id=chat_id, user_id=current_user.id):
+            raise HTTPException(status_code=404, detail="Chat not found")
 
         use_local_rag = document_group_id is not None
         if not use_web_search and not use_local_rag:
@@ -603,13 +605,15 @@ async def create_mission(
             created_at=mission_context.created_at,
             user_request=mission_context.user_request
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to create mission: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to create mission")
 
 @router.get("/missions/{mission_id}/status", response_model=MissionStatus)
 async def get_mission_status(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -648,7 +652,7 @@ async def get_mission_status(
 
 @router.get("/missions/{mission_id}/phase-status")
 async def get_mission_phase_status(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -688,7 +692,7 @@ async def get_mission_phase_status(
 
 @router.get("/missions/{mission_id}/stats", response_model=MissionStats)
 async def get_mission_stats(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -722,7 +726,7 @@ async def get_mission_stats(
 
 @router.get("/missions/{mission_id}/complete-stats", response_model=MissionStats)
 async def get_complete_mission_stats(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie)
 ):
     """Get complete mission statistics by calculating from all database logs."""
@@ -794,7 +798,7 @@ async def get_complete_mission_stats(
 
 @router.get("/missions/{mission_id}/plan", response_model=MissionPlan)
 async def get_mission_plan(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -827,7 +831,7 @@ async def get_mission_plan(
 
 @router.get("/missions/{mission_id}/notes")
 async def get_mission_notes(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     limit: int = 50,
     offset: int = 0,
     current_user: User = Depends(get_current_user_from_cookie),
@@ -984,7 +988,7 @@ async def get_mission_logs(
 
 @router.get("/missions/{mission_id}/draft", response_model=MissionDraft)
 async def get_mission_draft(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -1001,7 +1005,7 @@ async def get_mission_draft(
 
 @router.get("/missions/{mission_id}/report", response_model=MissionReport)
 async def get_mission_report(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -1097,7 +1101,7 @@ async def get_mission_report_version(
 
 @router.put("/missions/{mission_id}/report")
 async def update_mission_report(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     report_content: str = Body(..., embed=True),
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager),
@@ -1187,7 +1191,7 @@ async def update_mission_report(
 
 @router.post("/missions/{mission_id}/resume")
 async def resume_mission_execution(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     request: Request,
     current_user: User = Depends(get_current_user_from_cookie),
     controller: AgentController = Depends(get_user_specific_agent_controller)
@@ -1410,7 +1414,7 @@ async def resume_mission_execution(
 
 @router.post("/missions/{mission_id}/stop")
 async def stop_mission_execution(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     controller: AgentController = Depends(get_agent_controller)
 ):
@@ -1442,7 +1446,7 @@ async def stop_mission_execution(
 
 @router.post("/missions/{mission_id}/resume-round/{round_num}")
 async def resume_from_round(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     round_num: int,
     request: Request,
     current_user: User = Depends(get_current_user_from_cookie),
@@ -1608,7 +1612,7 @@ class UnifiedResumeRequest(BaseModel):
 
 @router.post("/missions/{mission_id}/revise-outline")
 async def revise_and_resume(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     revision_request: ReviseOutlineRequest,
     request: Request,
     current_user: User = Depends(get_current_user_from_cookie),
@@ -1730,7 +1734,7 @@ async def revise_and_resume(
 
 @router.get("/missions/{mission_id}/outline-history")
 async def get_outline_history(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     controller: AgentController = Depends(get_user_specific_agent_controller)
 ):
@@ -2040,7 +2044,7 @@ async def get_outline_history(
 
 @router.post("/missions/{mission_id}/unified-resume")
 async def unified_resume(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     resume_request: UnifiedResumeRequest,
     request: Request,
     current_user: User = Depends(get_current_user_from_cookie),
@@ -2195,7 +2199,7 @@ async def unified_resume(
 
 @router.post("/missions/{mission_id}/start")
 async def start_mission_execution(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     request: Request,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager),
@@ -2793,7 +2797,7 @@ async def start_mission_execution(
 
 @router.get("/missions/{mission_id}/context", response_model=MissionContextResponse)
 async def get_mission_context_data(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -2823,7 +2827,7 @@ async def get_mission_context_data(
 
 @router.get("/missions/{mission_id}/info")
 async def get_mission_info(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -2878,7 +2882,7 @@ async def get_mission_info(
 
 @router.get("/missions/{mission_id}/settings", response_model=MissionSettingsResponse)
 async def get_mission_settings(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -2937,7 +2941,7 @@ async def get_mission_settings(
 
 @router.get("/missions/{mission_id}/comprehensive-settings")
 async def get_comprehensive_mission_settings(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
 ):
@@ -3025,7 +3029,7 @@ async def get_comprehensive_mission_settings(
 
 @router.post("/missions/{mission_id}/settings", response_model=MissionSettingsResponse)
 async def update_mission_settings(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     settings_update: MissionSettingsUpdate,
     current_user: User = Depends(get_current_user_from_cookie),
     context_mgr: AsyncContextManager = Depends(get_context_manager)
@@ -3065,7 +3069,7 @@ class MarkdownContent(BaseModel):
 
 @router.post("/missions/{mission_id}/report/docx")
 async def download_report_as_docx(
-    mission_id: str,
+    mission_id: OwnedMissionId,
     content: MarkdownContent,
     current_user: User = Depends(get_current_user_from_cookie)
 ):

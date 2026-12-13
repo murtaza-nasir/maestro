@@ -244,7 +244,8 @@ class BackgroundDocumentProcessor:
             if 'user_id' not in update:
                 update['user_id'] = int(user_id)
             
-            response = requests.post(backend_url, json=update, timeout=5)
+            from auth.internal_token import internal_auth_headers
+            response = requests.post(backend_url, json=update, headers=internal_auth_headers(), timeout=5)
             response.raise_for_status()
             print(f"Successfully sent progress update to backend for user {user_id}")
         except requests.exceptions.RequestException as e:

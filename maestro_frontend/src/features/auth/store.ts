@@ -1,6 +1,13 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { apiClient } from '../../config/api'
+import {
+  setAuthToken,
+  getAuthToken,
+  setCsrfToken as setCsrfTokenValue,
+  getCsrfToken as getCsrfTokenValue,
+  setUnauthorizedHandler,
+} from './authToken'
 
 interface User {
   id: number
@@ -30,7 +37,7 @@ interface AuthState {
 export const useAuthStore = create<AuthState>()(
   // @ts-ignore
   persist(
-    (set, get) => ({
+    (set) => ({
       user: null,
       isAuthenticated: false,
       csrfToken: null,
@@ -56,12 +63,16 @@ export const useAuthStore = create<AuthState>()(
           )
           
           if (response.data.access_token) {
-            set({ 
+            // Token stays in memory only; the HttpOnly cookie covers page reloads
+            setAuthToken(response.data.access_token)
+            setCsrfTokenValue(response.data.csrf_token || null)
+            set({
               user: response.data.user,
               isAuthenticated: true,
-              accessToken: response.data.access_token
+              accessToken: response.data.access_token,
+              csrfToken: response.data.csrf_token || null
             })
-            
+
             apiClient.defaults.headers.common['Authorization'] = `Bearer ${response.data.access_token}`
           }
         } catch (error) {
@@ -78,12 +89,13 @@ export const useAuthStore = create<AuthState>()(
           })
           
           if (response.data.access_token) {
-            set({ 
+            setAuthToken(response.data.access_token)
+            set({
               user: response.data.user,
               isAuthenticated: true,
               accessToken: response.data.access_token
             })
-            
+
             apiClient.defaults.headers.common['Authorization'] = `Bearer ${response.data.access_token}`
           }
         } catch (error) {
@@ -98,60 +110,55 @@ export const useAuthStore = create<AuthState>()(
         } catch (error) {
           console.error('Logout request failed:', error)
         } finally {
-          set({ 
-            user: null, 
+          setAuthToken(null)
+          setCsrfTokenValue(null)
+          set({
+            user: null,
             isAuthenticated: false,
-            accessToken: null
+            accessToken: null,
+            csrfToken: null
           })
-          
+
           delete apiClient.defaults.headers.common['Authorization']
         }
       },
 
       setCsrfToken: (token: string) => {
+        setCsrfTokenValue(token)
         set({ csrfToken: token })
         apiClient.defaults.headers.common['X-CSRF-Token'] = token
       },
-      
+
       setAccessToken: (token: string) => {
+        setAuthToken(token)
         set({ accessToken: token })
         apiClient.defaults.headers.common['Authorization'] = `Bearer ${token}`
       },
-      
+
       getAccessToken: () => {
-        return (get() as AuthState).accessToken
+        return getAuthToken()
       },
-      
+
       getCsrfToken: () => {
-        return (get() as AuthState).csrfToken
+        // Falls back to the csrf_token cookie after a page reload
+        return getCsrfTokenValue()
       },
 
       checkAuth: async () => {
         try {
-          const token = (get() as AuthState).accessToken
-          if (!token) {
-            set({ 
-              user: null, 
-              isAuthenticated: false 
-            })
-            return
-          }
+          // No token check here: after a reload the token is not in memory and the
+          // HttpOnly cookie authenticates /me (the interceptor adds a Bearer header if we have one)
+          const response = await apiClient.get('/api/auth/me')
 
-          const response = await apiClient.get('/api/auth/me', {
-            headers: {
-              'Authorization': `Bearer ${token}`
-            }
-          })
-          
           if (response.data) {
-            set({ 
+            set({
               user: response.data,
-              isAuthenticated: true 
+              isAuthenticated: true
             })
-            apiClient.defaults.headers.common['Authorization'] = `Bearer ${token}`
           } else {
-            set({ 
-              user: null, 
+            setAuthToken(null)
+            set({
+              user: null,
               isAuthenticated: false,
               accessToken: null
             })
@@ -159,8 +166,9 @@ export const useAuthStore = create<AuthState>()(
           }
         } catch (error) {
           console.error('Auth check failed:', error)
-          set({ 
-            user: null, 
+          setAuthToken(null)
+          set({
+            user: null,
             isAuthenticated: false,
             accessToken: null
           })
@@ -170,17 +178,24 @@ export const useAuthStore = create<AuthState>()(
     }),
     {
       name: 'auth-storage',
+      // Never persist tokens: only the UI's "logged in as" state. Version 1 drops the
+      // accessToken/csrfToken that older builds wrote to localStorage.
+      version: 1,
+      migrate: (persistedState: unknown) => {
+        const state = { ...(persistedState as Record<string, unknown> | undefined) }
+        delete state.accessToken
+        delete state.csrfToken
+        return state
+      },
       partialize: (state: AuthState) => ({
         user: state.user,
         isAuthenticated: state.isAuthenticated,
-        csrfToken: state.csrfToken,
-        accessToken: state.accessToken,
       }),
     }
   )
 )
 
-// Expose auth store globally for API client access
-if (typeof window !== 'undefined') {
-  (window as any).__AUTH_STORE__ = useAuthStore
-}
+// A 401 from our own API (see config/api.ts) logs the user out
+setUnauthorizedHandler(() => {
+  useAuthStore.getState().logout()
+})

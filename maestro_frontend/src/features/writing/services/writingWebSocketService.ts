@@ -142,30 +142,9 @@ export class WritingWebSocketService {
   }
 
   private async getAccessToken(): Promise<string | null> {
-    // Try to get token from various sources
-    try {
-      // Try auth store first
-      const { useAuthStore } = await import('../../../features/auth/store');
-      const token = useAuthStore.getState().getAccessToken();
-      if (token) return token;
-    } catch (error) {
-      console.warn('Failed to get token from auth store:', error);
-    }
-
-    // Try cookies
-    const cookies = document.cookie.split(';');
-    for (const cookie of cookies) {
-      const [name, value] = cookie.trim().split('=');
-      if (name === 'access_token') {
-        return decodeURIComponent(value);
-      }
-    }
-
-    // Try localStorage
-    const localToken = localStorage.getItem('access_token');
-    if (localToken) return localToken;
-
-    return null;
+    // In-memory token only; without it the HttpOnly cookie authenticates the WebSocket
+    const { getAuthToken } = await import('../../../features/auth/authToken');
+    return getAuthToken();
   }
 
   public isConnected(): boolean {

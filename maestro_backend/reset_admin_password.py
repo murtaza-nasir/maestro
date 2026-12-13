@@ -15,8 +15,26 @@ sys.path.append('/app' if os.path.exists('/app') else os.path.dirname(os.path.ab
 
 from database.database import SessionLocal, engine
 from database.models import User
-from auth.security import get_password_hash
+from auth.security import get_password_hash, is_default_admin_password
 import argparse
+
+
+def _generate_password():
+    import secrets
+    import string
+    alphabet = string.ascii_letters + string.digits + string.punctuation
+    return ''.join(secrets.choice(alphabet) for _ in range(16))
+
+
+def _password_acceptable(password):
+    """Reject known default passwords and anything shorter than 8 characters."""
+    if is_default_admin_password(password):
+        print("❌ Refusing to set a known default password. Choose a unique password.")
+        return False
+    if len(password) < 8:
+        print("❌ Password must be at least 8 characters long.")
+        return False
+    return True
 
 def reset_admin_password(username='admin', new_password=None, interactive=True):
     """Reset the admin user password."""
@@ -57,13 +75,13 @@ def reset_admin_password(username='admin', new_password=None, interactive=True):
             else:
                 # Use environment variable or generate secure password
                 new_password = os.environ.get('ADMIN_PASSWORD')
-                if not new_password:
-                    import secrets
-                    import string
-                    alphabet = string.ascii_letters + string.digits + string.punctuation
-                    new_password = ''.join(secrets.choice(alphabet) for _ in range(16))
+                if not new_password or is_default_admin_password(new_password):
+                    new_password = _generate_password()
                     print(f"Generated password: {new_password}")
-        
+
+        if not _password_acceptable(new_password):
+            return False
+
         # Update password
         admin_user.hashed_password = get_password_hash(new_password)
         admin_user.updated_at = datetime.now(timezone.utc)
@@ -109,9 +127,15 @@ def create_admin_user(username='admin', password=None, interactive=True):
                     password = password1
                     break
             else:
-                # Use environment variable
-                password = os.environ.get('ADMIN_PASSWORD', 'admin123')
-        
+                # Use environment variable, or generate a secure password (never a shared default)
+                password = os.environ.get('ADMIN_PASSWORD')
+                if not password or is_default_admin_password(password):
+                    password = _generate_password()
+                    print(f"Generated password: {password}")
+
+        if not _password_acceptable(password):
+            return False
+
         # Get email if interactive
         email = None
         if interactive:

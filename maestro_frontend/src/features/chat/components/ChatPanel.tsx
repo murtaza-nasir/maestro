@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
+import rehypeSanitize from 'rehype-sanitize'
 import { useChatStore } from '../store'
 import { useMissionStore } from '../../mission/store'
 import { getDocumentGroups } from '../../documents/api'
@@ -22,6 +23,7 @@ import {
 import { useToast } from '../../../components/ui/toast'
 import { Send, Loader2, Bot, User, Sparkles, Settings, FolderPlus } from 'lucide-react'
 import { buildApiUrl, API_CONFIG } from '../../../config/api'
+import { authHeaders } from '../../auth/authToken'
 import { MissionSettingsDialog } from '../../mission/components/MissionSettingsDialog'
 import { formatChatMessageTime } from '../../../utils/timezone'
 import { useTheme } from '../../../contexts/ThemeContext'
@@ -105,9 +107,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
     try {
       const response = await fetch(buildApiUrl(`/api/missions/${missionId}/document-group`), {
         method: 'GET',
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('access_token') || ''}`,
-        },
+        headers: authHeaders('GET'),
         credentials: 'include',
       })
       
@@ -468,7 +468,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('access_token') || ''}`,
+          ...authHeaders('POST'),
         },
         credentials: 'include', // Include cookies for authentication
         body: JSON.stringify({
@@ -629,7 +629,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('access_token') || ''}`,
+          ...authHeaders('POST'),
         },
         credentials: 'include',
         body: JSON.stringify({
@@ -824,7 +824,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
                     <div className="prose prose-xs max-w-none text-current text-sm">
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
-                        rehypePlugins={[rehypeRaw]}
+                        rehypePlugins={[rehypeRaw, rehypeSanitize]}
                         components={{
                           // Customize link rendering
                           a: ({node, ...props}) => <a {...props} target="_blank" rel="noopener noreferrer" className={msg.role === 'user' ? "text-primary-foreground/80 hover:underline" : "text-primary hover:underline"} />,
