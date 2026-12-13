@@ -238,15 +238,9 @@ class AgentController:
             )
             self.tool_registry.register_tool(web_search_def)
 
-            # Python Tool
-            python_tool_instance = PythonTool()
-            python_tool_def = ToolDefinition(
-                name=python_tool_instance.name,
-                description=python_tool_instance.description,
-                parameters_schema=python_tool_instance.parameters_schema,
-                implementation=python_tool_instance.execute
-            )
-            self.tool_registry.register_tool(python_tool_def)
+            # Python Tool: intentionally NOT registered. It runs exec() without a sandbox, and the
+            # planner offers every registered tool to the LLM, so prompt-injected web/document
+            # content could run code on the server. See tools/python_tool.py.
 
             # File Reader Tool
             file_reader_instance = FileReaderTool()

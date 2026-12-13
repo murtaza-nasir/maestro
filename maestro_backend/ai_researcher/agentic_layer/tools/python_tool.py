@@ -1,5 +1,15 @@
+import os
 from pydantic import BaseModel, Field
 from typing import Dict, Any
+
+# exec() with empty builtins is trivially escapable (e.g. via ().__class__.__mro__), so this
+# tool is disabled unless an operator explicitly opts in and accepts that LLM-chosen code will
+# run inside the backend process. It is not registered with the agents by default.
+UNSAFE_PYTHON_TOOL_ENV = "MAESTRO_ENABLE_UNSAFE_PYTHON_TOOL"
+
+
+def unsafe_python_tool_enabled() -> bool:
+    return os.getenv(UNSAFE_PYTHON_TOOL_ENV, "false").lower() == "true"
 
 # Define the input schema
 class PythonCodeInput(BaseModel):
@@ -27,6 +37,12 @@ class PythonTool:
         Returns:
             A dictionary containing the standard output, standard error, or an execution error message.
         """
+        if not unsafe_python_tool_enabled():
+            return {
+                "stdout": "",
+                "stderr": "",
+                "error": f"The Python executor is disabled (no sandbox). Set {UNSAFE_PYTHON_TOOL_ENV}=true to enable it at your own risk.",
+            }
         print(f"Executing Python Tool (Placeholder - UNSAFE) with code:\n---\n{code}\n---")
         # --- Placeholder & UNSAFE Logic ---
         # WARNING: NEVER use exec() or eval() directly on untrusted input in production.
