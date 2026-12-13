@@ -3,7 +3,9 @@ import logging
 import time
 import psutil
 from datetime import datetime, timedelta
+from sqlalchemy import text
 from sqlalchemy.orm import Session
+from fastapi.concurrency import run_in_threadpool
 
 from api.schemas import SystemStatus
 from auth.dependencies import get_current_user_from_cookie
@@ -18,7 +20,7 @@ router = APIRouter()
 _start_time = time.time()
 
 @router.get("/status", response_model=SystemStatus)
-async def get_system_status(current_user: User = Depends(get_current_user_from_cookie)):
+def get_system_status(current_user: User = Depends(get_current_user_from_cookie)):
     """Get the current system status and health information."""
     try:
         # Calculate uptime
@@ -47,7 +49,7 @@ async def get_system_status(current_user: User = Depends(get_current_user_from_c
         try:
             from database.database import engine
             with engine.connect() as conn:
-                conn.execute("SELECT 1")
+                conn.execute(text("SELECT 1"))
             components["database"] = "healthy"
         except Exception as e:
             logger.error(f"Database connection failed: {e}")
@@ -120,7 +122,7 @@ async def check_document_consistency(
         # Check document ownership unless admin
         if not current_user.is_admin:
             from database import crud
-            doc = crud.get_document(db, doc_id, current_user.id)
+            doc = await run_in_threadpool(crud.get_document, db, doc_id, current_user.id)
             if not doc:
                 raise HTTPException(status_code=404, detail="Document not found or access denied")
         

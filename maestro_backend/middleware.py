@@ -1,15 +1,25 @@
 from fastapi import Request, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer
 from sqlalchemy.orm import Session
 from typing import Optional
 import logging
 
-from database.database import get_db
+from database.database import SessionLocal
 from database import crud
 from auth import security
 from ai_researcher.user_context import set_current_user
 
 logger = logging.getLogger(__name__)
+
+
+def _load_user(username: str):
+    """Look up a user with a short-lived session (runs in the threadpool)."""
+    db = SessionLocal()
+    try:
+        return crud.get_user_by_username(db, username=username)
+    finally:
+        db.close()
 
 async def user_context_middleware(request: Request, call_next):
     """
@@ -31,16 +41,13 @@ async def user_context_middleware(request: Request, call_next):
         if token:
             username = security.verify_token(token)
             if username:
-                # Get database session
-                db = next(get_db())
-                try:
-                    user = crud.get_user_by_username(db, username=username)
-                    if user:
-                        # Set user in context for dynamic config access
-                        set_current_user(user)
-                        logger.debug(f"Set current user context: {username}")
-                finally:
-                    db.close()
+                # The query is synchronous: run it off the event loop so a slow query or an
+                # exhausted connection pool cannot stall every other request
+                user = await run_in_threadpool(_load_user, username)
+                if user:
+                    # Set user in context for dynamic config access
+                    set_current_user(user)
+                    logger.debug(f"Set current user context: {username}")
     except Exception as e:
         logger.debug(f"Error setting user context in middleware: {e}")
         # Don't fail the request if context setting fails

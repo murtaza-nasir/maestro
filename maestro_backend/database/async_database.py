@@ -3,8 +3,10 @@ Async database configuration using SQLAlchemy with asyncpg driver.
 This provides non-blocking database operations for the application.
 """
 import os
+import asyncio
 import logging
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy import text
 from sqlalchemy.pool import NullPool
 from contextlib import asynccontextmanager
 
@@ -28,33 +30,64 @@ else:
     logger.error(f"Unsupported database URL format for async: {DATABASE_URL}")
     ASYNC_DATABASE_URL = None
 
-# Create async engine
+# Pool sizing for the pooled engine (main event loop). Keep the totals of the sync and
+# async pools well below Postgres max_connections (100 by default).
+ASYNC_DB_POOL_SIZE = int(os.getenv("ASYNC_DB_POOL_SIZE", "10"))
+ASYNC_DB_MAX_OVERFLOW = int(os.getenv("ASYNC_DB_MAX_OVERFLOW", "10"))
+DB_POOL_RECYCLE = int(os.getenv("DB_POOL_RECYCLE", "1800"))
+
+# Why two engines: asyncpg connections are bound to the event loop that created them.
+# The API runs on the main uvicorn loop, but every mission runs in a worker thread with
+# its own short-lived event loop. A single pooled engine would hand a connection created
+# on one loop to another loop ("attached to a different loop" errors), which is why this
+# module used NullPool everywhere. Now the main loop (registered at startup via
+# set_pooled_loop) gets a real connection pool, and any other loop keeps NullPool, so
+# connections never cross loops and nothing is left pooled on a loop that has closed.
+_pooled_loop = None
+
 if ASYNC_DATABASE_URL:
+    # Pooled engine, used only on the registered main event loop
     async_engine = create_async_engine(
         ASYNC_DATABASE_URL,
-        # Use NullPool to avoid connection pool issues in async context
-        poolclass=NullPool,
+        pool_size=ASYNC_DB_POOL_SIZE,
+        max_overflow=ASYNC_DB_MAX_OVERFLOW,
+        pool_pre_ping=True,  # Verify connections before using
+        pool_recycle=DB_POOL_RECYCLE,
         echo=False,  # Set to True for SQL query debugging
         future=True,  # Use SQLAlchemy 2.0 style
     )
-    
-    # Alternative: Use proper async pool configuration
-    # async_engine = create_async_engine(
-    #     ASYNC_DATABASE_URL,
-    #     pool_size=50,  # Number of persistent connections
-    #     max_overflow=30,  # Maximum overflow connections
-    #     pool_pre_ping=True,  # Verify connections before using
-    #     pool_recycle=3600,  # Recycle connections after 1 hour
-    #     echo=False,
-    #     future=True,
-    # )
+    # Unpooled engine for every other event loop (mission threads, scripts)
+    nullpool_async_engine = create_async_engine(
+        ASYNC_DATABASE_URL,
+        poolclass=NullPool,
+        echo=False,
+        future=True,
+    )
     
     logger.info(f"Created async engine for PostgreSQL database")
 else:
     async_engine = None
+    nullpool_async_engine = None
     logger.error("Async database engine not created - invalid database URL")
 
-# Create async session factory
+def set_pooled_loop(loop=None):
+    """Register the event loop allowed to use the pooled engine (call from the main loop at startup)."""
+    global _pooled_loop
+    if loop is None:
+        loop = asyncio.get_running_loop()
+    _pooled_loop = loop
+
+def _engine_for_current_loop():
+    """Pooled engine on the registered main loop, NullPool engine anywhere else."""
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    if _pooled_loop is not None and current_loop is _pooled_loop:
+        return async_engine
+    return nullpool_async_engine
+
+# Create async session factory (the engine is chosen per session, see _engine_for_current_loop)
 AsyncSessionLocal = async_sessionmaker(
     async_engine,
     class_=AsyncSession,
@@ -74,7 +107,7 @@ async def get_async_db():
     if not async_engine:
         raise RuntimeError("Async database engine not initialized")
     
-    async with AsyncSessionLocal() as session:
+    async with AsyncSessionLocal(bind=_engine_for_current_loop()) as session:
         try:
             yield session
             await session.commit()
@@ -92,7 +125,7 @@ async def get_async_db_session() -> AsyncSession:
     if not async_engine:
         raise RuntimeError("Async database engine not initialized")
     
-    return AsyncSessionLocal()
+    return AsyncSessionLocal(bind=_engine_for_current_loop())
 
 async def test_async_connection():
     """Test async database connection"""
@@ -101,9 +134,9 @@ async def test_async_connection():
         return False
     
     try:
-        async with async_engine.connect() as conn:
-            result = await conn.execute("SELECT 1")
-            await result.fetchone()
+        async with _engine_for_current_loop().connect() as conn:
+            result = await conn.execute(text("SELECT 1"))
+            result.fetchone()
         logger.info("Async database connection test successful")
         return True
     except Exception as e:
