@@ -45,7 +45,7 @@ def get_setting_with_fallback(
     # 2. Check for user-level setting
     user_settings = get_user_settings()
     if user_settings:
-        user_value = user_settings.get("research_parameters", {}).get(setting_key)
+        user_value = (user_settings.get("research_parameters") or {}).get(setting_key)
         if user_value is not None:
             return user_value
 

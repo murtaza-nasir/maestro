@@ -479,12 +479,13 @@ async def create_mission(
 
         # Capture all user settings
         user_settings = current_user.settings or {}
-        research_params = user_settings.get("research_parameters", {})
+        # `or {}`: the key is present with a null value until the user saves research settings
+        research_params = user_settings.get("research_parameters") or {}
         # Add auto_create_document_group from the request to research_params
         research_params["auto_create_document_group"] = auto_create_document_group
         
         # Capture model configuration
-        ai_settings = user_settings.get("ai_endpoints", {})
+        ai_settings = user_settings.get("ai_endpoints") or {}
         model_config = {
             "fast_provider": ai_settings.get("fast_llm_provider"),
             "fast_model": ai_settings.get("fast_llm_model"),

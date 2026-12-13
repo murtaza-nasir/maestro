@@ -73,7 +73,9 @@ def update_user_settings(db: Session, user_id: int, settings: Dict[str, Any]) ->
     """Update a user's settings."""
     db_user = db.query(User).filter(User.id == user_id).first()
     if db_user:
-        db_user.settings = settings
+        # Never store a section as null: callers do user.settings.get("section", {}).get(...),
+        # which only defaults when the key is absent (the UI round-trips unset sections as null)
+        db_user.settings = {k: v for k, v in (settings or {}).items() if v is not None}
         db_user.updated_at = get_current_time()
         db.commit()
         db.refresh(db_user)
@@ -408,14 +410,26 @@ def create_mission(db: Session, mission_id: str, chat_id: str, user_request: str
     db.refresh(db_mission)
     return db_mission
 
+def _is_uuid(value) -> bool:
+    """Mission ids are UUIDs; anything else cannot match (and would make the driver raise)."""
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
 def get_mission(db: Session, mission_id: str, user_id: int) -> Optional[Mission]:
     """Get a mission by ID, ensuring it belongs to the user through the chat."""
+    if not _is_uuid(mission_id):
+        return None
     return db.query(Mission).join(Chat).filter(
         and_(Mission.id == mission_id, Chat.user_id == user_id)
     ).first()
 
 def get_mission_by_id(db: Session, mission_id: str) -> Optional[Mission]:
     """Get a mission by ID without an ownership check (internal use only)."""
+    if not _is_uuid(mission_id):
+        return None
     return db.query(Mission).filter(Mission.id == mission_id).first()
 
 def get_chat_missions(db: Session, chat_id: str, user_id: int) -> List[Mission]:
