@@ -16,23 +16,21 @@ import json
 from ai_researcher import config # Import config to access cache settings
 from ai_researcher.core_rag.metadata_extractor import MetadataExtractor # Import the extractor
 from ai_researcher.dynamic_config import get_web_fetch_provider
+from ai_researcher.global_semaphore import ProcessWideSemaphore
 
 logger = logging.getLogger(__name__)
 
-# Global semaphore to limit concurrent web fetches
-# This prevents blocking the thread pool when multiple fetches happen
-# Make it lazy to avoid event loop binding issues
+# Process-wide limit on concurrent web fetches. Missions run in separate threads/event loops,
+# so this must be a cross-loop semaphore for the limit to actually bind.
 _WEB_FETCH_SEMAPHORE = None
 _SEMAPHORE_LOCK = threading.Lock()
 
 def get_web_fetch_semaphore():
-    """Get or create the web fetch semaphore for the current event loop."""
+    """Get the process-wide web fetch semaphore (max WEB_FETCH_MAX_CONCURRENT, default 3)."""
     global _WEB_FETCH_SEMAPHORE
-    loop = asyncio.get_event_loop()
     with _SEMAPHORE_LOCK:
-        # Create a new semaphore for this event loop if needed
-        if _WEB_FETCH_SEMAPHORE is None or _WEB_FETCH_SEMAPHORE._loop != loop:
-            _WEB_FETCH_SEMAPHORE = asyncio.Semaphore(3)  # Allow max 3 concurrent fetches
+        if _WEB_FETCH_SEMAPHORE is None:
+            _WEB_FETCH_SEMAPHORE = ProcessWideSemaphore(int(os.getenv("WEB_FETCH_MAX_CONCURRENT", "3")))
         return _WEB_FETCH_SEMAPHORE
 
 # Define cache directory relative to this file or project root

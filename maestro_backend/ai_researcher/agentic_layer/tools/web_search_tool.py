@@ -8,6 +8,7 @@ import time
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional, Callable
 from datetime import datetime
+from ai_researcher.global_semaphore import ProcessWideSemaphore
 
 # Import dynamic config to access user-specific provider settings
 from ai_researcher.dynamic_config import (
@@ -57,8 +58,8 @@ class WebSearchTool:
     """
     Tool for performing web searches using the configured provider (Tavily or LinkUp).
     """
-    # Class-level semaphore for rate limiting (max 2 concurrent requests)
-    # Make it lazy to avoid event loop binding issues
+    # Process-wide semaphore for rate limiting (max 2 concurrent requests by default).
+    # Must be cross-loop: each mission runs in its own thread and event loop.
     _rate_limit_semaphore = None
     _semaphore_lock = threading.Lock()
     # Add delay between requests to avoid rate limits
@@ -67,12 +68,10 @@ class WebSearchTool:
     
     @classmethod
     def _get_semaphore(cls):
-        """Get or create the rate limit semaphore for the current event loop."""
-        loop = asyncio.get_event_loop()
+        """Get the process-wide rate limit semaphore (WEB_SEARCH_MAX_CONCURRENT, default 2)."""
         with cls._semaphore_lock:
-            # Create a new semaphore for this event loop if needed
-            if cls._rate_limit_semaphore is None or cls._rate_limit_semaphore._loop != loop:
-                cls._rate_limit_semaphore = asyncio.Semaphore(2)
+            if cls._rate_limit_semaphore is None:
+                cls._rate_limit_semaphore = ProcessWideSemaphore(int(os.getenv("WEB_SEARCH_MAX_CONCURRENT", "2")))
             return cls._rate_limit_semaphore
     
     def __init__(self, controller=None):
