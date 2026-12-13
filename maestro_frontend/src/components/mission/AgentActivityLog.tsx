@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Card, CardContent } from '../ui/card';
 import { Button } from '../ui/button';
 import { Bot, Activity, ChevronDown } from 'lucide-react';
@@ -45,6 +45,43 @@ export interface ExecutionLogEntry {
   file_interactions?: string[];
 }
 
+interface LogRowProps {
+  log: ExecutionLogEntry;
+  index: number;
+  isExpanded: boolean;
+  onToggle: (index: number) => void;
+}
+
+// Memoized so appending a log (or toggling one entry) doesn't re-render every card in a long list.
+const LogRow = React.memo(({ log, index, isExpanded, onToggle }: LogRowProps) => {
+  // Choose the appropriate renderer based on agent name
+  let LogRenderer;
+  const agentName = log.agent_name.toLowerCase();
+  
+  if (agentName.includes('research')) {
+    LogRenderer = ResearchAgentLog;
+  } else if (agentName.includes('planning')) {
+    LogRenderer = PlanningAgentLog;
+  } else if (agentName.includes('writing')) {
+    LogRenderer = WritingAgentLog;
+  } else if (agentName.includes('reflection')) {
+    LogRenderer = ReflectionAgentLog;
+  } else {
+    LogRenderer = DefaultLogRenderer;
+  }
+
+  return (
+    <LogEntryCard
+      log={log}
+      isExpanded={isExpanded}
+      onToggleExpansion={() => onToggle(index)}
+    >
+      <LogRenderer log={log} isExpanded={isExpanded} />
+    </LogEntryCard>
+  );
+});
+LogRow.displayName = 'LogRow';
+
 interface AgentActivityLogProps {
   logs: ExecutionLogEntry[];
   isLoading?: boolean;
@@ -71,7 +108,7 @@ export const AgentActivityLog: React.FC<AgentActivityLogProps> = ({
   const [expandedLogs, setExpandedLogs] = useState<Set<number>>(new Set());
   const logContainerRef = useRef<HTMLDivElement>(null);
 
-  const toggleLogExpansion = (index: number) => {
+  const toggleLogExpansion = useCallback((index: number) => {
     setExpandedLogs(prev => {
       const newSet = new Set(prev);
       if (newSet.has(index)) {
@@ -81,7 +118,7 @@ export const AgentActivityLog: React.FC<AgentActivityLogProps> = ({
       }
       return newSet;
     });
-  };
+  }, []);
 
   // Auto-scroll to bottom when new logs arrive
   useEffect(() => {
@@ -94,38 +131,6 @@ export const AgentActivityLog: React.FC<AgentActivityLogProps> = ({
       });
     }
   }, [logs]);
-
-  const renderLogEntry = (log: ExecutionLogEntry, index: number) => {
-    const isExpanded = expandedLogs.has(index);
-    
-    // Choose the appropriate renderer based on agent name
-    let LogRenderer;
-    const agentName = log.agent_name.toLowerCase();
-    
-    if (agentName.includes('research')) {
-      LogRenderer = ResearchAgentLog;
-    } else if (agentName.includes('planning')) {
-      LogRenderer = PlanningAgentLog;
-    } else if (agentName.includes('writing')) {
-      LogRenderer = WritingAgentLog;
-    } else if (agentName.includes('reflection')) {
-      LogRenderer = ReflectionAgentLog;
-    } else {
-      LogRenderer = DefaultLogRenderer;
-    }
-
-
-    return (
-      <LogEntryCard
-        key={index}
-        log={log}
-        isExpanded={isExpanded}
-        onToggleExpansion={() => toggleLogExpansion(index)}
-      >
-        <LogRenderer log={log} isExpanded={isExpanded} />
-      </LogEntryCard>
-    );
-  };
 
   return (
     <div className="flex flex-col h-full max-h-full overflow-hidden space-y-2">
@@ -193,7 +198,15 @@ export const AgentActivityLog: React.FC<AgentActivityLogProps> = ({
             </div>
           )}
           
-          {logs.map((log, index) => renderLogEntry(log, index))}
+          {logs.map((log, index) => (
+            <LogRow
+              key={index}
+              log={log}
+              index={index}
+              isExpanded={expandedLogs.has(index)}
+              onToggle={toggleLogExpansion}
+            />
+          ))}
         </CardContent>
       </Card>
     </div>
