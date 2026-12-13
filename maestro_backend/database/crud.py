@@ -719,7 +719,44 @@ def get_next_queued_document(db: Session) -> Optional[Document]:
         or_(Document.processing_status == 'pending', Document.processing_status == 'queued')
     ).order_by(Document.created_at).first()
 
-def update_document_status(db: Session, doc_id: str, user_id: int, status: str, 
+def reset_stale_processing_documents(db: Session, stale_after_minutes: int = 60,
+                                     max_attempts: int = 3) -> Dict[str, int]:
+    """
+    Requeue documents stuck in 'processing' after a document-processor crash.
+
+    The processor bumps updated_at on every progress step, so a document whose
+    updated_at is older than `stale_after_minutes` is not being worked on. It is
+    put back to 'pending', or marked 'failed' once it has been requeued
+    `max_attempts` times (a document that keeps crashing the processor).
+    """
+    from datetime import timedelta
+    cutoff = get_current_time() - timedelta(minutes=stale_after_minutes)
+    stale_docs = db.query(Document).filter(
+        Document.processing_status == 'processing',
+        or_(Document.updated_at.is_(None), Document.updated_at < cutoff)
+    ).all()
+    requeued = failed = 0
+    for document in stale_docs:
+        metadata = dict(document.metadata_ or {})
+        attempts = int(metadata.get('stale_requeue_count', 0)) + 1
+        metadata['stale_requeue_count'] = attempts
+        if attempts > max_attempts:
+            document.processing_status = 'failed'
+            metadata['processing_error'] = (
+                f"Processing was interrupted {attempts} times; giving up. Re-upload to try again."
+            )
+            failed += 1
+        else:
+            document.processing_status = 'pending'
+            document.upload_progress = 0
+            requeued += 1
+        document.metadata_ = metadata
+        document.updated_at = get_current_time()
+    if stale_docs:
+        db.commit()
+    return {"requeued": requeued, "failed": failed}
+
+def update_document_status(db: Session, doc_id: str, user_id: int, status: str,
                           progress: Optional[int] = None, error: Optional[str] = None,
                           chunk_count: Optional[int] = None) -> Optional[Document]:
     """Update the processing status and progress of a document."""

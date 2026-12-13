@@ -305,6 +305,27 @@ async def transform_note_for_frontend(note) -> dict:
 context_manager: Optional[AsyncContextManager] = None
 agent_controller: Optional[AgentController] = None
 
+# Missions whose start/resume was accepted and whose worker has not finished yet.
+# Only touched from the event loop, and the check-and-add happens without an await
+# in between, so two concurrent requests cannot both claim the same mission.
+_active_mission_runs: set = set()
+
+def _claim_mission_run(mission_id: str) -> bool:
+    """Atomically reserve a mission for execution; False if it is already starting or running."""
+    from ai_researcher.agentic_layer.controller.utils.mission_lifecycle import get_lifecycle_manager
+    if mission_id in _active_mission_runs or get_lifecycle_manager().is_mission_running(mission_id):
+        return False
+    _active_mission_runs.add(mission_id)
+    return True
+
+def _release_mission_run(mission_id: str):
+    _active_mission_runs.discard(mission_id)
+
+def _pool_is_saturated(thread_pool) -> bool:
+    """True if a new mission would have to wait for a free worker thread."""
+    is_saturated = getattr(thread_pool, "is_saturated", None)
+    return bool(is_saturated()) if callable(is_saturated) else False
+
 async def initialize_ai_components():
     """Initialize the AI research components."""
     global context_manager, agent_controller
@@ -1208,6 +1229,8 @@ async def resume_mission_execution(
 ):
     """Resume a stopped mission."""
     logger.warning(f"[RESUME ENDPOINT] Resume mission endpoint called for {mission_id} by user {current_user.username}")
+    run_submitted = False
+    claimed = False
     try:
         mission_context = controller.context_manager.get_mission_context(mission_id)
         if not mission_context:
@@ -1216,6 +1239,10 @@ async def resume_mission_execution(
                 status_code=404,
                 detail="Mission not found"
             )
+        
+        # Reject a concurrent start/resume of the same mission
+        if mission_id in _active_mission_runs:
+            raise HTTPException(status_code=409, detail="Mission is already starting or running")
         
         logger.info(f"Attempting to resume mission {mission_id} with status: {mission_context.status}")
 
@@ -1386,8 +1413,14 @@ async def resume_mission_execution(
                 new_loop.close()
 
         import threading
+        if not _claim_mission_run(mission_id):
+            raise HTTPException(status_code=409, detail="Mission is already starting or running")
+        claimed = True
+        queued = _pool_is_saturated(thread_pool)
         logger.info(f"[DEBUG] About to run_in_executor for mission {mission_id}")
         future = loop.run_in_executor(thread_pool, run_mission_in_thread)
+        run_submitted = True
+        future.add_done_callback(lambda _f: _release_mission_run(mission_id))
         logger.info(f"[DEBUG] Thread creation initiated for mission {mission_id}")
         
         # Register the future for cancellation support
@@ -1397,7 +1430,13 @@ async def resume_mission_execution(
         logger.info(f"[DEBUG] Future registered for mission {mission_id}")
         
         logger.info(f"Mission {mission_id} resume initiated successfully")
-        return {"message": "Mission execution resumed", "mission_id": mission_id}
+        if queued:
+            return {
+                "message": "Mission queued: all mission worker threads are busy. It will resume when a running mission finishes.",
+                "mission_id": mission_id,
+                "queued": True
+            }
+        return {"message": "Mission execution resumed", "mission_id": mission_id, "queued": False}
     except HTTPException:
         raise
     except Exception as e:
@@ -1406,6 +1445,9 @@ async def resume_mission_execution(
             status_code=500,
             detail="Failed to resume mission execution"
         )
+    finally:
+        if claimed and not run_submitted:
+            _release_mission_run(mission_id)
 
 
 @router.post("/missions/{mission_id}/stop")
@@ -2207,10 +2249,15 @@ async def start_mission_execution(
     This endpoint is the single point of entry for initiating research.
     IMPORTANT: This now returns immediately and runs all heavy operations in background.
     """
+    run_submitted = False
     try:
         mission_context = context_mgr.get_mission_context(mission_id)
         if not mission_context:
             raise HTTPException(status_code=404, detail="Mission not found")
+        
+        # Reject a second start (e.g. a double click) while this mission is starting or running
+        if not _claim_mission_run(mission_id):
+            raise HTTPException(status_code=409, detail="Mission is already starting or running")
         
         # IMPORTANT: Read settings with correct priority:
         # 1. Mission-specific settings (from Settings dialog) - HIGHEST PRIORITY
@@ -2718,8 +2765,11 @@ async def start_mission_execution(
                 
             except Exception as e:
                 logger.error(f"Error in mission preparation/execution for {mission_id}: {e}", exc_info=True)
-                # Update mission status to failed
+                # Update mission status to failed (metadata alone left the real status 'planning'/'running')
                 await context_mgr.update_mission_metadata(mission_id, {"status": "failed", "error_info": str(e)})
+                current = context_mgr.get_mission_context(mission_id)
+                if current is None or current.status not in ("paused", "stopped", "failed"):
+                    await context_mgr.update_mission_status(mission_id, "failed", str(e))
                 # Log error to frontend
                 await context_mgr.log_execution_step(
                     mission_id=mission_id,
@@ -2761,13 +2811,24 @@ async def start_mission_execution(
         
         # Execute in background thread pool
         import threading
+        queued = _pool_is_saturated(thread_pool)
         future = loop.run_in_executor(thread_pool, run_background_task)
+        run_submitted = True
+        # The claim is held until the worker finishes (or the queued job is cancelled)
+        future.add_done_callback(lambda _f: _release_mission_run(mission_id))
         
         # Update status to indicate we're starting
         await context_mgr.update_mission_metadata(mission_id, {"status": "planning"})
         
+        if queued:
+            logger.warning(f"All mission worker threads are busy; mission {mission_id} is queued")
+            return {
+                "message": "Mission queued: all mission worker threads are busy. It will start when a running mission finishes.",
+                "mission_id": mission_id,
+                "queued": True
+            }
         logger.info(f"Mission {mission_id} preparation and execution started in background")
-        return {"message": "Mission execution started", "mission_id": mission_id}
+        return {"message": "Mission execution started", "mission_id": mission_id, "queued": False}
         
     except HTTPException:
         raise
@@ -2777,6 +2838,9 @@ async def start_mission_execution(
             status_code=500,
             detail="Failed to start mission execution"
         )
+    finally:
+        if not run_submitted:
+            _release_mission_run(mission_id)
 
 @router.get("/missions/{mission_id}/context", response_model=MissionContextResponse)
 async def get_mission_context_data(
