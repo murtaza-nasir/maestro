@@ -126,11 +126,12 @@ cd maestro
 # or
 .\setup-env.ps1   # Windows PowerShell
 
-# Start services
-docker compose up -d
+# Start services (detects an NVIDIA GPU automatically)
+./start.sh
+# or manually: docker compose up -d   (NVIDIA GPU: add -f docker-compose.yml -f docker-compose.gpu.yml)
 
 # Monitor startup (takes 5-10 minutes first time)
-docker compose logs -f maestro-backend
+docker compose logs -f backend
 ```
 
 Access at **http://localhost** • Default: `admin` / `pass found in .env`
@@ -140,7 +141,7 @@ For detailed installation instructions, see the [Installation Guide](https://mur
 ## Configuration
 
 - **CPU Mode**: Use `docker compose -f docker-compose.cpu.yml up -d`
-- **GPU Support**: Automatic detection on Linux/Windows with NVIDIA GPUs
+- **GPU Support**: `./start.sh` detects NVIDIA GPUs automatically; manually use `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d`
 - **Network Access**: Configure via setup script options
 
 For troubleshooting and advanced configuration, see the [documentation](https://murtaza-nasir.github.io/maestro/).

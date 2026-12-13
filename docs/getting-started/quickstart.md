@@ -115,7 +115,7 @@ The `setup-env.sh` (or `setup-env.ps1` on Windows) is an interactive configurati
     docker compose -f docker-compose.cpu.yml up -d
     
     # With NVIDIA GPU and CUDA support:
-    docker compose up -d
+    docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
     ```
     
     !!! warning "Windows Line Endings"

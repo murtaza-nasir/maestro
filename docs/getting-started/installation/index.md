@@ -106,7 +106,10 @@ Before proceeding with installation:
     MAESTRO uses these default ports:
 
     - Port 80: Web interface (nginx)
-    - Port 5432: PostgreSQL database
+
+    PostgreSQL is no longer published on the host. To reach it from the host
+    (psql, pgAdmin), uncomment the `127.0.0.1:5432:5432` mapping under the
+    `postgres` service in `docker-compose.yml`.
 
 ## Installation Methods Comparison
 
@@ -126,9 +129,10 @@ MAESTRO supports different deployment profiles:
 
 ### Default Profile
 ```bash
-docker compose up -d --build
+./start.sh                # detects an NVIDIA GPU and picks the right files
+docker compose up -d --build   # base file only: CPU-safe, no GPU reservation
 ```
-Runs with automatic GPU detection if available.
+For an NVIDIA GPU, add the override: `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build`.
 
 ### CPU-Only Profile
 ```bash
