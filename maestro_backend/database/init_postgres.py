@@ -56,7 +56,13 @@ def create_default_admin():
             if not admin_exists:
                 # Get admin credentials from environment or use defaults
                 admin_username = os.environ.get('ADMIN_USERNAME', 'admin')
-                admin_password = os.environ.get('ADMIN_PASSWORD', 'admin123')
+                admin_password = os.environ.get('ADMIN_PASSWORD')
+                generated_password = False
+                if not admin_password:
+                    # Never fall back to a well-known password: generate one and show it once.
+                    import secrets
+                    admin_password = secrets.token_urlsafe(16)
+                    generated_password = True
                 
                 # Create default admin
                 admin = models.User(
@@ -74,7 +80,13 @@ def create_default_admin():
                 session.add(admin)
                 session.commit()
                 logger.info(f"Default admin user created (username: {admin_username})")
-                if admin_password == 'admin123':
+                if generated_password:
+                    logger.warning(
+                        "ADMIN_PASSWORD is not set; generated a random admin password: %s "
+                        "(shown once - log in and change it, or set ADMIN_PASSWORD in .env)",
+                        admin_password,
+                    )
+                elif admin_password == 'admin123':
                     logger.warning("⚠️  IMPORTANT: Using default password - change immediately!")
                 else:
                     logger.info("Admin user created with custom password from environment")
