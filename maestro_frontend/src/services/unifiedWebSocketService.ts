@@ -3,7 +3,7 @@
  * Centralizes all WebSocket connections to prevent duplicates and manage connections efficiently
  */
 import React from 'react'
-import { useAuthStore } from '../features/auth/store'
+import { useAuthStore } from '../features/auth/store' // logout teardown + reconnect gating
 
 interface WebSocketMessage {
   type: string
@@ -283,9 +283,9 @@ class UnifiedWebSocketService {
         connection.config.onError(error as Error)
       }
       
-      // Schedule reconnection, unless there is no token to connect with (logged out):
-      // the online/visibility handlers retry once the user is back.
-      if (!connection.closedByClient && this.getAuthToken()) {
+      // Schedule reconnection unless logged out (the online/visibility handlers retry later).
+      // Check the auth state, not the token: with cookie auth there may be no token in JS.
+      if (!connection.closedByClient && useAuthStore.getState().isAuthenticated) {
         this.scheduleReconnect(connectionKey)
       }
     }
