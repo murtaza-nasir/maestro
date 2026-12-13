@@ -100,17 +100,19 @@ Respond with ONLY one word:
 - NO if this appears to be an error or placeholder
 """
         
-        # Use fast model for validation
-        response = await controller.model_dispatcher.generate_async(
-            prompt=validation_prompt,
+        # Use the configured fast-tier model for validation (agent_mode="fast" resolves it)
+        response, _ = await controller.model_dispatcher.dispatch(
+            messages=[{"role": "user", "content": validation_prompt}],
+            agent_mode="fast",
             max_tokens=10,
             temperature=0.1,
-            model="claude-3-haiku-20240307"  # Use fast model
+            mission_id=mission_id,
         )
         
         if response and response.choices and response.choices[0].message.content:
             result = response.choices[0].message.content.strip().upper()
-            is_valid = "YES" in result
+            # Exact leading token: "NO ... not YES-worthy" must not count as YES
+            is_valid = result.startswith("YES")
             
             if not is_valid:
                 logger.warning(f"Single section outline deemed invalid by fast LLM validation")
