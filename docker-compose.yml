@@ -51,7 +51,9 @@ services:
     restart: unless-stopped
     logging: *default-logging
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maestro_user} -d ${POSTGRES_DB:-maestro_db}"]
+      # -h 127.0.0.1 (TCP): on first start initdb runs a temporary socket-only server, and a
+      # socket check would report healthy before the backend can connect over the network.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-maestro_user} -d ${POSTGRES_DB:-maestro_db}"]
       interval: 10s
       timeout: 5s
       retries: 5
