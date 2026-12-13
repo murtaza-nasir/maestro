@@ -51,6 +51,12 @@ http {
             proxy_set_header X-Forwarded-Proto $scheme;
         }
         
+        # Internal service-to-service endpoints (doc-processor -> backend) are called
+        # directly on the compose network and must never be reachable through the proxy
+        location /api/internal/ {
+            return 404;
+        }
+
         # Backend API
         location /api/ {
             proxy_pass http://backend:8000;

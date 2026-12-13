@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
@@ -1264,11 +1264,15 @@ async def bulk_reembed_documents(
 
 # Note: The following endpoint is for internal use by the doc-processor service
 @router.post("/internal/document-progress", status_code=202, include_in_schema=False)
-async def post_document_progress(update: schemas.DocumentProgressUpdate):
+async def post_document_progress(update: schemas.DocumentProgressUpdate, request: Request):
     """
     Internal endpoint for the document processor to post progress updates.
     These updates are then broadcast to the relevant user via WebSockets.
+    Requires the shared X-Internal-Token header (see auth/internal_token.py).
     """
+    from auth.internal_token import INTERNAL_TOKEN_HEADER, is_valid_internal_token
+    if not is_valid_internal_token(request.headers.get(INTERNAL_TOKEN_HEADER)):
+        raise HTTPException(status_code=403, detail="Forbidden")
     try:
         logger.debug(f"Received progress update: {update.dict()}")
         await send_document_update(str(update.user_id), update.dict())
