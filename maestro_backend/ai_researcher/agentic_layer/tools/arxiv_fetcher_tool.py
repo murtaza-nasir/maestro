@@ -24,6 +24,8 @@ import os
 import tarfile
 import gzip
 import io
+import threading
+import time
 from bs4 import BeautifulSoup
 import html2text
 
@@ -31,6 +33,77 @@ logger = logging.getLogger(__name__)
 
 # Cache directory for arXiv papers
 CACHE_DIR = pathlib.Path("ai_researcher/data/arxiv_cache/")
+
+# arXiv asks automated clients to make no more than ~1 request every 3 seconds. This limiter is
+# process-wide (all missions/threads/event loops share it).
+ARXIV_MIN_REQUEST_INTERVAL = float(os.getenv("ARXIV_MIN_REQUEST_INTERVAL", "3.0"))
+ARXIV_MAX_ATTEMPTS = 3
+_arxiv_limiter_lock = threading.Lock()
+_arxiv_next_slot = 0.0
+
+
+async def _arxiv_throttle() -> None:
+    """Waits for the next free request slot (reserved atomically across threads)."""
+    global _arxiv_next_slot
+    with _arxiv_limiter_lock:
+        now = time.monotonic()
+        wait = max(0.0, _arxiv_next_slot - now)
+        _arxiv_next_slot = now + wait + ARXIV_MIN_REQUEST_INTERVAL
+    if wait > 0:
+        await asyncio.sleep(wait)
+
+
+async def _arxiv_request(session: aiohttp.ClientSession, url: str, headers: Optional[Dict[str, str]] = None,
+                         timeout: float = 30) -> Tuple[int, bytes, Optional[str]]:
+    """
+    GET with the shared rate limit; retries 429/503 with exponential backoff, honoring
+    Retry-After. Returns (status, body, charset) of the final attempt.
+    """
+    status, body, charset = 0, b"", None
+    for attempt in range(ARXIV_MAX_ATTEMPTS):
+        await _arxiv_throttle()
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+            status = response.status
+            body = await response.read()
+            charset = response.charset
+            retry_after = response.headers.get("Retry-After", "")
+        if status not in (429, 503) or attempt == ARXIV_MAX_ATTEMPTS - 1:
+            break
+        delay = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 5.0 * (2 ** attempt)
+        delay = min(delay, 60.0)
+        logger.warning(f"arXiv returned HTTP {status} for {url}; retrying in {delay:.0f}s (attempt {attempt + 1}/{ARXIV_MAX_ATTEMPTS})")
+        await asyncio.sleep(delay)
+    return status, body, charset
+
+
+def _html_to_markdown(html_content: str) -> Optional[str]:
+    """CPU-bound ar5iv HTML -> markdown conversion (run in a thread)."""
+    soup = BeautifulSoup(html_content, 'html.parser')
+
+    # Remove script, style, and navigation elements
+    for element in soup(["script", "style", "nav", "header", "footer"]):
+        element.decompose()
+
+    # Try to find the main article content
+    main_content = None
+    # Look for specific ar5iv/arxiv HTML structure
+    for selector in ['article', 'div.ltx_document', 'main', 'div#main-content']:
+        main_content = soup.select_one(selector)
+        if main_content:
+            break
+
+    if not main_content:
+        main_content = soup.find('body')
+    if not main_content:
+        return None
+
+    # Convert to markdown for better formatting
+    h = html2text.HTML2Text()
+    h.ignore_links = False
+    h.ignore_images = True
+    h.body_width = 0  # Don't wrap lines
+    h.skip_internal_links = True
+    return h.handle(str(main_content))
 
 class ArXivFetcherTool:
     """
@@ -41,11 +114,11 @@ class ArXivFetcherTool:
     # Regex patterns for arXiv URLs
     ARXIV_PATTERNS = [
         r'(?:https?://)?arxiv\.org/abs/(\d{4}\.\d{4,5}(?:v\d+)?)',  # New format: 2312.12345
-        r'(?:https?://)?arxiv\.org/abs/([a-z\-]+/\d{7}(?:v\d+)?)',  # Old format: cs.AI/0301234
+        r'(?:https?://)?arxiv\.org/abs/([a-z\-]+(?:\.[A-Za-z]{2})?/\d{7}(?:v\d+)?)',  # Old format: cs.AI/0301234
         r'(?:https?://)?arxiv\.org/html/(\d{4}\.\d{4,5}(?:v\d+)?)',  # HTML version new format
-        r'(?:https?://)?arxiv\.org/html/([a-z\-]+/\d{7}(?:v\d+)?)',  # HTML version old format
+        r'(?:https?://)?arxiv\.org/html/([a-z\-]+(?:\.[A-Za-z]{2})?/\d{7}(?:v\d+)?)',  # HTML version old format
         r'(?:https?://)?arxiv\.org/pdf/(\d{4}\.\d{4,5}(?:v\d+)?)',  # PDF link new format
-        r'(?:https?://)?arxiv\.org/pdf/([a-z\-]+/\d{7}(?:v\d+)?)',  # PDF link old format
+        r'(?:https?://)?arxiv\.org/pdf/([a-z\-]+(?:\.[A-Za-z]{2})?/\d{7}(?:v\d+)?)',  # PDF link old format
         r'(?:https?://)?ar5iv\.org/abs/(\d{4}\.\d{4,5}(?:v\d+)?)',  # ar5iv mirror
         r'(?:https?://)?ar5iv\.org/html/(\d{4}\.\d{4,5}(?:v\d+)?)',  # ar5iv HTML version
     ]
@@ -73,8 +146,9 @@ class ArXivFetcherTool:
             match = re.search(pattern, url, re.IGNORECASE)
             if match:
                 paper_id = match.group(1)
-                # Normalize paper ID (remove version if needed for API)
-                base_id = paper_id.split('v')[0] if 'v' in paper_id else paper_id
+                # Normalize paper ID: strip only a trailing version suffix (v1, v2...), so old-style
+                # ids such as "solv-int/9901001v1" keep the "v" inside the archive name
+                base_id = re.sub(r'v\d+$', '', paper_id)
                 return True, base_id
         return False, None
     
@@ -92,12 +166,11 @@ class ArXivFetcherTool:
         
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(api_url, timeout=30) as response:
-                    if response.status != 200:
-                        logger.error(f"Failed to fetch arXiv metadata: HTTP {response.status}")
-                        return None
-                    
-                    xml_content = await response.text()
+                status, body, charset = await _arxiv_request(session, api_url, timeout=30)
+                if status != 200:
+                    logger.error(f"Failed to fetch arXiv metadata: HTTP {status}")
+                    return None
+                xml_content = body.decode(charset or 'utf-8', errors='replace')
                     
             # Parse XML response
             root = ET.fromstring(xml_content)
@@ -154,7 +227,7 @@ class ArXivFetcherTool:
                 try:
                     pub_date = datetime.datetime.fromisoformat(metadata['published'].replace('Z', '+00:00'))
                     metadata['publication_year'] = pub_date.year
-                except:
+                except Exception:
                     pass
             
             logger.info(f"Successfully fetched metadata for arXiv paper: {metadata['title']}")
@@ -188,56 +261,31 @@ class ArXivFetcherTool:
                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                     }
                     
-                    async with session.get(ar5iv_url, headers=headers, timeout=30) as response:
-                        if response.status != 200:
-                            logger.debug(f"ar5iv not available at {ar5iv_url}: HTTP {response.status}")
-                            continue
+                    status, body, charset = await _arxiv_request(session, ar5iv_url, headers=headers, timeout=30)
+                    if status != 200:
+                        logger.debug(f"ar5iv not available at {ar5iv_url}: HTTP {status}")
+                        continue
+                    
+                    html_content = body.decode(charset or 'utf-8', errors='replace')
+                    
+                    # Check if we got a real paper or an error/template page
+                    if "You will be analyzing" in html_content or "paper_summaries" in html_content:
+                        logger.warning(f"Got template/prompt content instead of paper from {ar5iv_url}")
+                        continue
+                    
+                    # Parsing a full paper is CPU-bound; keep it off the event loop
+                    text = await asyncio.to_thread(_html_to_markdown, html_content)
+                    if text is None:
+                        logger.warning(f"Could not find main content in HTML from {ar5iv_url}")
+                        continue
+                    
+                    # Sanity check - make sure we got real content
+                    if len(text) < 1000:
+                        logger.warning(f"Extracted text too short ({len(text)} chars) from {ar5iv_url}")
+                        continue
                         
-                        html_content = await response.text()
-                        
-                        # Check if we got a real paper or an error/template page
-                        if "You will be analyzing" in html_content or "paper_summaries" in html_content:
-                            logger.warning(f"Got template/prompt content instead of paper from {ar5iv_url}")
-                            continue
-                        
-                        # Parse HTML and extract text
-                        soup = BeautifulSoup(html_content, 'html.parser')
-                        
-                        # Remove script, style, and navigation elements
-                        for element in soup(["script", "style", "nav", "header", "footer"]):
-                            element.decompose()
-                        
-                        # Try to find the main article content
-                        main_content = None
-                        
-                        # Look for specific ar5iv/arxiv HTML structure
-                        for selector in ['article', 'div.ltx_document', 'main', 'div#main-content']:
-                            main_content = soup.select_one(selector)
-                            if main_content:
-                                break
-                        
-                        if not main_content:
-                            main_content = soup.find('body')
-                        
-                        if main_content:
-                            # Convert to markdown for better formatting
-                            h = html2text.HTML2Text()
-                            h.ignore_links = False
-                            h.ignore_images = True
-                            h.body_width = 0  # Don't wrap lines
-                            h.skip_internal_links = True
-                            
-                            text = h.handle(str(main_content))
-                            
-                            # Sanity check - make sure we got real content
-                            if len(text) < 1000:
-                                logger.warning(f"Extracted text too short ({len(text)} chars) from {ar5iv_url}")
-                                continue
-                                
-                            logger.info(f"Successfully extracted text from ar5iv for {arxiv_id} ({len(text)} chars)")
-                            return text
-                        else:
-                            logger.warning(f"Could not find main content in HTML from {ar5iv_url}")
+                    logger.info(f"Successfully extracted text from ar5iv for {arxiv_id} ({len(text)} chars)")
+                    return text
             except asyncio.TimeoutError:
                 logger.debug(f"Timeout while fetching {ar5iv_url}")
             except Exception as e:
@@ -263,58 +311,61 @@ class ArXivFetcherTool:
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                 }
                 
-                async with session.get(source_url, headers=headers, timeout=30) as response:
-                    if response.status != 200:
-                        logger.debug(f"Source not available for {arxiv_id}: HTTP {response.status}")
-                        return None
-                    
-                    # The source can be a .tar.gz, .gz, or plain .tex file
-                    content = await response.read()
-                    
-                    # Try to process as tar.gz first (most common)
-                    try:
-                        with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as tar:
-                            tex_content = []
-                            for member in tar.getmembers():
-                                if member.name.endswith('.tex'):
-                                    f = tar.extractfile(member)
-                                    if f:
-                                        tex_content.append(f.read().decode('utf-8', errors='ignore'))
-                            
-                            if tex_content:
-                                # Combine all .tex files
-                                combined = '\n\n'.join(tex_content)
-                                # Clean LaTeX to extract readable text
-                                text = self._clean_latex_to_text(combined)
-                                logger.info(f"Extracted text from LaTeX source for {arxiv_id} ({len(text)} chars)")
-                                return text
-                    except:
-                        pass
-                    
-                    # Try as gzipped single file
-                    try:
-                        content = gzip.decompress(content).decode('utf-8', errors='ignore')
-                        text = self._clean_latex_to_text(content)
-                        logger.info(f"Extracted text from gzipped LaTeX for {arxiv_id} ({len(text)} chars)")
-                        return text
-                    except:
-                        pass
-                    
-                    # Try as plain text/LaTeX
-                    try:
-                        content = content.decode('utf-8', errors='ignore')
-                        text = self._clean_latex_to_text(content)
-                        logger.info(f"Extracted text from plain LaTeX for {arxiv_id} ({len(text)} chars)")
-                        return text
-                    except:
-                        pass
-                    
-                    logger.debug(f"Could not process source format for {arxiv_id}")
+                status, content, _ = await _arxiv_request(session, source_url, headers=headers, timeout=30)
+                if status != 200:
+                    logger.debug(f"Source not available for {arxiv_id}: HTTP {status}")
                     return None
+                
+                # The source can be a .tar.gz, .gz, or plain .tex file; unpacking and
+                # cleaning is CPU-bound, so do it in a worker thread
+                return await asyncio.to_thread(self._source_bytes_to_text, content, arxiv_id)
                     
         except Exception as e:
             logger.debug(f"Error fetching arXiv source for {arxiv_id}: {e}")
             return None
+    
+    def _source_bytes_to_text(self, content: bytes, arxiv_id: str) -> Optional[str]:
+        """Turns a downloaded e-print payload (tar.gz, gz or plain TeX) into readable text."""
+        # Try to process as tar.gz first (most common)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as tar:
+                tex_content = []
+                for member in tar.getmembers():
+                    if member.name.endswith('.tex'):
+                        f = tar.extractfile(member)
+                        if f:
+                            tex_content.append(f.read().decode('utf-8', errors='ignore'))
+                
+                if tex_content:
+                    # Combine all .tex files
+                    combined = '\n\n'.join(tex_content)
+                    # Clean LaTeX to extract readable text
+                    text = self._clean_latex_to_text(combined)
+                    logger.info(f"Extracted text from LaTeX source for {arxiv_id} ({len(text)} chars)")
+                    return text
+        except Exception:
+            pass
+        
+        # Try as gzipped single file
+        try:
+            decoded = gzip.decompress(content).decode('utf-8', errors='ignore')
+            text = self._clean_latex_to_text(decoded)
+            logger.info(f"Extracted text from gzipped LaTeX for {arxiv_id} ({len(text)} chars)")
+            return text
+        except Exception:
+            pass
+        
+        # Try as plain text/LaTeX
+        try:
+            decoded = content.decode('utf-8', errors='ignore')
+            text = self._clean_latex_to_text(decoded)
+            logger.info(f"Extracted text from plain LaTeX for {arxiv_id} ({len(text)} chars)")
+            return text
+        except Exception:
+            pass
+        
+        logger.debug(f"Could not process source format for {arxiv_id}")
+        return None
     
     def _clean_latex_to_text(self, latex_content: str) -> str:
         """
@@ -377,14 +428,13 @@ class ArXivFetcherTool:
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                 }
                 
-                async with session.get(pdf_url, headers=headers, timeout=60) as response:
-                    if response.status != 200:
-                        logger.error(f"Failed to fetch arXiv PDF: HTTP {response.status}")
-                        return None
-                    
-                    pdf_content = await response.read()
-                    logger.info(f"Successfully fetched PDF for arXiv paper {arxiv_id} ({len(pdf_content)} bytes)")
-                    return pdf_content
+                status, pdf_content, _ = await _arxiv_request(session, pdf_url, headers=headers, timeout=60)
+                if status != 200:
+                    logger.error(f"Failed to fetch arXiv PDF: HTTP {status}")
+                    return None
+                
+                logger.info(f"Successfully fetched PDF for arXiv paper {arxiv_id} ({len(pdf_content)} bytes)")
+                return pdf_content
                     
         except asyncio.TimeoutError:
             logger.error(f"Timeout while fetching arXiv PDF for {arxiv_id}")
@@ -519,7 +569,7 @@ class ArXivFetcherTool:
                 logger.info(f"Falling back to PDF for {arxiv_id}...")
                 pdf_content = await self.fetch_arxiv_pdf(arxiv_id)
                 if pdf_content:
-                    text = self.extract_text_from_pdf(pdf_content)
+                    text = await asyncio.to_thread(self.extract_text_from_pdf, pdf_content)
                     if text:
                         fetch_method = "pdf"
                         logger.info(f"Successfully fetched paper via PDF")
