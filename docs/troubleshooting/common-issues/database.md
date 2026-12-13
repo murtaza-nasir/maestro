@@ -95,20 +95,25 @@ docker exec maestro-postgres psql -U maestro_user -d maestro_db -c "\l+"
 
 ### Migration Failed
 
-**Error:** Migration error on startup
+**Error:** `Database migration failed` in the backend log on startup
+
+Migrations are applied by Alembic every time the backend starts; a failed migration is rolled
+back and the backend refuses to continue, so your data is left as it was.
 
 **Solution:**
 ```bash
-# Check migration status
-docker compose logs maestro-backend | grep -i migration
+# See the error
+docker compose logs backend | grep -i -B2 -A20 "migration failed"
 
-# Re-run migrations
-docker exec maestro-backend python -m database.init_postgres
+# Where is the database? (state=versioned current=... head=...)
+docker compose exec backend python -m database.migrate --status
 
-# If that fails, reset database
-docker compose down -v
-docker compose up -d
+# Retry
+docker compose exec backend python -m database.init_postgres
 ```
+
+If it still fails, open an issue with the log. Do not reset the database to fix a migration
+error unless you have a backup (`pg_dump`). See `architecture/database-migrations.md`.
 
 ## Performance Issues
 
