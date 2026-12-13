@@ -2,7 +2,7 @@ import pytest
 
 # These tests import the full backend stack, which needs torch (installed in the
 # Docker image, not in the light dev/CI environment).
-pytest.importorskip("torch")
+pytest.importorskip("torch", minversion="2.0")  # minversion: tests/runtime_stubs.py stubs have no __version__
 
 import json
 import pytest
