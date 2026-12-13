@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useCallback } from 'react'
 import { Card, CardContent } from '../../../components/ui/card'
 import { Button } from '../../../components/ui/button'
@@ -12,7 +13,12 @@ interface PlanTabProps {
 }
 
 export const PlanTab: React.FC<PlanTabProps> = ({ missionId }) => {
-  const { activeMission, setMissionPlan, missionLogs } = useMissionStore()
+  const { activeMission, setMissionPlan } = useMissionStore(
+    useShallow((state) => ({
+      activeMission: state.activeMission,
+      setMissionPlan: state.setMissionPlan,
+    }))
+  )
   const { addToast } = useToast()
   const [isLoading, setIsLoading] = useState(false)
   const [showUnifiedModal, setShowUnifiedModal] = useState(false)

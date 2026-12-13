@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useRef } from 'react'
 import { Button } from '../../../components/ui/button'
 import { Card, CardContent } from '../../../components/ui/card'
@@ -29,7 +30,11 @@ export const WritingChatPanel: React.FC = () => {
   const [showSearchSettingsModal, setShowSearchSettingsModal] = useState(false)
   
   // Get user settings for defaults
-  const { settings: userSettings } = useSettingsStore()
+  const { settings: userSettings } = useSettingsStore(
+    useShallow((state) => ({
+      settings: state.settings,
+    }))
+  )
   const userParams = userSettings?.research_parameters
   
   // Single source of truth for all search settings - initialized with user preferences
@@ -45,19 +50,21 @@ export const WritingChatPanel: React.FC = () => {
   const { addToast } = useToast()
 
   // Get state and actions from writing store
-  const {
-    getCurrentMessages,
-    getSessionLoading,
-    currentSession,
-    activeChat,
-    createChat,
-    setActiveChat,
-    clearMessages,
-    sendMessage,
-    regenerateMessage,
-    removeMessage,
-    getCurrentAgentStatus,
-  } = useWritingStore()
+  const { getCurrentMessages, getSessionLoading, currentSession, activeChat, createChat, setActiveChat, clearMessages, sendMessage, regenerateMessage, removeMessage, getCurrentAgentStatus } = useWritingStore(
+    useShallow((state) => ({
+      getCurrentMessages: state.getCurrentMessages,
+      getSessionLoading: state.getSessionLoading,
+      currentSession: state.currentSession,
+      activeChat: state.activeChat,
+      createChat: state.createChat,
+      setActiveChat: state.setActiveChat,
+      clearMessages: state.clearMessages,
+      sendMessage: state.sendMessage,
+      regenerateMessage: state.regenerateMessage,
+      removeMessage: state.removeMessage,
+      getCurrentAgentStatus: state.getCurrentAgentStatus,
+    }))
+  )
   
   const agentStatus = getCurrentAgentStatus()
   

@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useCallback } from 'react'
 import { MathMarkdown } from '../../../components/markdown/MathMarkdown'
 import { Card, CardContent } from '../../../components/ui/card'
@@ -40,9 +41,25 @@ interface ReportVersion {
 
 export const DraftTab: React.FC<DraftTabProps> = ({ missionId }) => {
   const { setView } = useViewStore()
-  const { activeMission, setMissionDraft, updateMissionReport, missions } = useMissionStore()
-  const { activeChat } = useChatStore()
-  const { createSession, selectSession } = useWritingStore()
+  const { activeMission, setMissionDraft, updateMissionReport, missions } = useMissionStore(
+    useShallow((state) => ({
+      activeMission: state.activeMission,
+      setMissionDraft: state.setMissionDraft,
+      updateMissionReport: state.updateMissionReport,
+      missions: state.missions,
+    }))
+  )
+  const { activeChat } = useChatStore(
+    useShallow((state) => ({
+      activeChat: state.activeChat,
+    }))
+  )
+  const { createSession, selectSession } = useWritingStore(
+    useShallow((state) => ({
+      createSession: state.createSession,
+      selectSession: state.selectSession,
+    }))
+  )
   const { addToast } = useToast()
   const [isEditing, setIsEditing] = useState(false)
   const [editedReport, setEditedReport] = useState('')

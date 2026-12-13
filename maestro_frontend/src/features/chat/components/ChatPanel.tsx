@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { useParams } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
@@ -59,19 +60,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ chatId: propChatId }) => {
     // Not in SplitPaneLayout context, controls will be disabled
   }
   
-  const { 
-    chats, 
-    activeChat, 
-    isLoading: chatLoading,
-    createChat, 
-    setActiveChat, 
-    addMessage, 
-    updateChatTitle,
-    updateChat: updateChatInStore,
-    associateMissionWithChat
-  } = useChatStore()
+  const { chats, activeChat, isLoading: chatLoading, createChat, setActiveChat, addMessage, updateChatTitle, updateChat: updateChatInStore, associateMissionWithChat } = useChatStore(
+    useShallow((state) => ({
+      chats: state.chats,
+      activeChat: state.activeChat,
+      isLoading: state.isLoading,
+      createChat: state.createChat,
+      setActiveChat: state.setActiveChat,
+      addMessage: state.addMessage,
+      updateChatTitle: state.updateChatTitle,
+      updateChat: state.updateChat,
+      associateMissionWithChat: state.associateMissionWithChat,
+    }))
+  )
 
-  const { missions, clearActiveMission } = useMissionStore()
+  const { missions, clearActiveMission } = useMissionStore(
+    useShallow((state) => ({
+      missions: state.missions,
+      clearActiveMission: state.clearActiveMission,
+    }))
+  )
   
   // Get the current mission associated with the active chat
   const currentMission = activeChat?.missionId

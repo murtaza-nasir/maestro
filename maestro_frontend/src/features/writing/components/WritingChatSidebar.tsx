@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useCallback } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { useWritingStore } from '../store'
@@ -24,15 +25,17 @@ export const WritingChatSidebar: React.FC<WritingChatSidebarProps> = React.memo(
   const [chatToDelete, setChatToDelete] = useState<{ id: string; title: string } | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   
-  const { 
-    chats, 
-    activeChat, 
-    isLoading, 
-    loadChats, 
-    createChat, 
-    setActiveChat, 
-    deleteChat 
-  } = useWritingStore()
+  const { chats, activeChat, isLoading, loadChats, createChat, setActiveChat, deleteChat } = useWritingStore(
+    useShallow((state) => ({
+      chats: state.chats,
+      activeChat: state.activeChat,
+      isLoading: state.isLoading,
+      loadChats: state.loadChats,
+      createChat: state.createChat,
+      setActiveChat: state.setActiveChat,
+      deleteChat: state.deleteChat,
+    }))
+  )
   
   // Get the store's set function for updating state
   // const updateChats = useWritingStore((state) => state.loadChats)

@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect } from 'react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../../../components/ui/dialog'
 import { Button } from '../../../components/ui/button'
@@ -20,7 +21,16 @@ interface SettingsDialogProps {
 }
 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({ open, onOpenChange }) => {
-  const { settings, profile, isLoading, error, loadSettings, updateSettings } = useSettingsStore()
+  const { settings, profile, isLoading, error, loadSettings, updateSettings } = useSettingsStore(
+    useShallow((state) => ({
+      settings: state.settings,
+      profile: state.profile,
+      isLoading: state.isLoading,
+      error: state.error,
+      loadSettings: state.loadSettings,
+      updateSettings: state.updateSettings,
+    }))
+  )
   const { user } = useAuthStore()
   const [activeTab, setActiveTab] = useState('profile')
 

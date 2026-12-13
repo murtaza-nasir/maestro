@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect, useCallback } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { useWritingStore } from '../store'
@@ -33,15 +34,17 @@ export const WritingSessionsSidebar: React.FC = React.memo(() => {
   const [isCreating, setIsCreating] = useState(false)
   const { addToast } = useToast()
 
-  const {
-    sessions,
-    currentSession,
-    getSessionLoading,
-    loadSessions,
-    createSession,
-    selectSession,
-    deleteSession
-  } = useWritingStore()
+  const { sessions, currentSession, getSessionLoading, loadSessions, createSession, selectSession, deleteSession } = useWritingStore(
+    useShallow((state) => ({
+      sessions: state.sessions,
+      currentSession: state.currentSession,
+      getSessionLoading: state.getSessionLoading,
+      loadSessions: state.loadSessions,
+      createSession: state.createSession,
+      selectSession: state.selectSession,
+      deleteSession: state.deleteSession,
+    }))
+  )
   
   // Get loading state for sessions (use a special key for general loading)
   const isLoading = getSessionLoading('sessions_loading')

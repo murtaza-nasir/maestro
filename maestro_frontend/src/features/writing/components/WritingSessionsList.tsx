@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect } from 'react'
 import { Button } from '../../../components/ui/button'
 import { Input } from '../../../components/ui/input'
@@ -26,15 +27,17 @@ export const WritingSessionsList: React.FC = () => {
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
   const { addToast } = useToast()
 
-  const {
-    sessions,
-    currentSession,
-    isLoading,
-    loadSessions,
-    createSession,
-    selectSession,
-    deleteSession
-  } = useWritingStore()
+  const { sessions, currentSession, isLoading, loadSessions, createSession, selectSession, deleteSession } = useWritingStore(
+    useShallow((state) => ({
+      sessions: state.sessions,
+      currentSession: state.currentSession,
+      isLoading: state.isLoading,
+      loadSessions: state.loadSessions,
+      createSession: state.createSession,
+      selectSession: state.selectSession,
+      deleteSession: state.deleteSession,
+    }))
+  )
 
   // Load sessions and document groups on mount
   useEffect(() => {

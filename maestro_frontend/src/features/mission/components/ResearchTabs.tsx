@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useEffect, useState } from 'react'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../../../components/ui/tabs'
 import { useMissionStore } from '../store'
@@ -30,7 +31,15 @@ export const ResearchTabs: React.FC<ResearchTabsProps> = ({
   isLoadingMoreLogs,
   totalLogsCount
 }) => {
-  const { activeTab, setActiveTab, ensureMissionInStore, missionContexts, fetchMissionContext } = useMissionStore()
+  const { activeTab, setActiveTab, ensureMissionInStore, missionContexts, fetchMissionContext } = useMissionStore(
+    useShallow((state) => ({
+      activeTab: state.activeTab,
+      setActiveTab: state.setActiveTab,
+      ensureMissionInStore: state.ensureMissionInStore,
+      missionContexts: state.missionContexts,
+      fetchMissionContext: state.fetchMissionContext,
+    }))
+  )
   const [activePlanTab, setActivePlanTab] = useState('outline')
   
   // Get mission context from store - will be updated via WebSocket

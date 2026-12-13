@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useState, useEffect } from 'react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../../../components/ui/dialog'
 import { Button } from '../../../components/ui/button'
@@ -30,7 +31,11 @@ export const WritingSearchSettingsModal: React.FC<WritingSearchSettingsModalProp
   settings,
   onSave,
 }) => {
-  const { settings: userSettings } = useSettingsStore()
+  const { settings: userSettings } = useSettingsStore(
+    useShallow((state) => ({
+      settings: state.settings,
+    }))
+  )
   const [localSettings, setLocalSettings] = useState<WritingSearchSettings>(settings)
 
   // Get defaults from user settings or use hardcoded defaults

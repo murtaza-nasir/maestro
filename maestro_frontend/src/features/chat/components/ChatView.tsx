@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React from 'react'
 import { useParams } from 'react-router-dom'
 import { useChatStore } from '../store'
@@ -13,7 +14,11 @@ export const ChatView: React.FC<ChatViewProps> = ({ chatId: propChatId }) => {
   const { chatId: paramChatId } = useParams<{ chatId: string }>()
   const chatId = propChatId || paramChatId
   
-  const { activeChat } = useChatStore()
+  const { activeChat } = useChatStore(
+    useShallow((state) => ({
+      activeChat: state.activeChat,
+    }))
+  )
 
   // Determine if we should show the research panel
   const showResearchPanel = Boolean(activeChat?.missionId)

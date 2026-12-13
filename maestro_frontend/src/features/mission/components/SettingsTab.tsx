@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import React, { useEffect, useState } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '../../../components/ui/card'
 import { Badge } from '../../../components/ui/badge'
@@ -60,8 +61,16 @@ interface ComprehensiveMissionSettings {
 export const SettingsTab: React.FC<SettingsTabProps> = ({ missionId }) => {
   const [settings, setSettings] = useState<ComprehensiveMissionSettings | null>(null)
   const [isLoading, setIsLoading] = useState(true)
-  const { missions } = useMissionStore()
-  const { activeChat } = useChatStore()
+  const { missions } = useMissionStore(
+    useShallow((state) => ({
+      missions: state.missions,
+    }))
+  )
+  const { activeChat } = useChatStore(
+    useShallow((state) => ({
+      activeChat: state.activeChat,
+    }))
+  )
 
   const mission = missions.find(m => m.id === missionId)
 
