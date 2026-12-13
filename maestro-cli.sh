@@ -29,6 +29,27 @@ print_error() {
     echo -e "${RED}[ERROR]${NC} $1"
 }
 
+# Pick the same compose files start.sh uses (GPU override only on an NVIDIA host
+# with the container toolkit; CPU file otherwise), so running a CLI command
+# never recreates the backend with a different GPU configuration.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -z "$FORCE_CPU_MODE" ] && [ -f "$SCRIPT_DIR/.env" ]; then
+    FORCE_CPU_MODE=$(awk -F= '/^FORCE_CPU_MODE=/ { v = $2 } END { print v }' "$SCRIPT_DIR/.env" | tr -d '\r"'"'"' ')
+    export FORCE_CPU_MODE
+fi
+source "$SCRIPT_DIR/detect_gpu.sh" > /dev/null
+compose_args=(--project-directory "$SCRIPT_DIR")
+for tok in $(get_compose_files); do
+    if [ "$tok" = "-f" ]; then
+        compose_args+=(-f)
+    else
+        compose_args+=("$SCRIPT_DIR/$tok")
+    fi
+done
+dc() {
+    docker compose "${compose_args[@]}" "$@"
+}
+
 # Function to check if Docker Compose is available
 check_docker_compose() {
     if ! command -v docker &> /dev/null; then
@@ -45,10 +66,9 @@ check_docker_compose() {
 # Function to ensure backend is running
 ensure_backend_running() {
     print_info "Checking if backend is running..."
-    if ! docker compose ps backend | grep -q "Up"; then
+    if ! dc ps backend | grep -q "Up"; then
         print_info "Starting backend service..."
-        docker compose up -d backend
-        sleep 5
+        dc up -d --wait backend
     fi
 }
 
@@ -56,7 +76,7 @@ ensure_backend_running() {
 run_direct_cli() {
     check_docker_compose
     ensure_backend_running
-    docker compose --profile cli run --rm cli python cli_ingest.py "$@"
+    dc --profile cli run --rm cli python cli_ingest.py "$@"
 }
 
 # Help function
