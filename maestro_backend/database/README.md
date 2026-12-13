@@ -49,12 +49,17 @@ User ─1:N→ Documents ←N:M→ DocumentGroups
 
 ### Running Migrations
 
-Migrations are automatically run on application startup, but you can run them manually:
+Schema changes are managed by Alembic (`maestro_backend/alembic/`). Pending migrations are
+applied automatically on startup (`python -m database.init_postgres`); to run or inspect them manually:
 
 ```bash
 cd maestro_backend
-python database/migrations/run_migrations.py
+python -m database.migrate            # upgrade to head
+python -m database.migrate --status   # show state
+alembic check                         # models vs. database
 ```
+
+See `docs/architecture/database-migrations.md`.
 
 ### Accessing the Database
 
@@ -107,38 +112,25 @@ crud.add_document_to_group(
 
 ## Migrations
 
+Migrations use Alembic. Revisions live in `alembic/versions/`.
+
 ### Creating a New Migration
 
-1. Create a new file in `migrations/`:
-```python
-# migration_XXX_description.py
-from sqlalchemy import Connection, text
-from .base_migration import BaseMigration
-
-class Migration(BaseMigration):
-    version = "XXX"
-    description = "What this migration does"
-    
-    def up(self, connection: Connection):
-        # Add your schema changes
-        connection.execute(text("ALTER TABLE ..."))
-    
-    def down(self, connection: Connection):
-        # Reversal logic (if possible)
-        pass
-```
-
-2. Run the migration:
+1. Edit `database/models.py`.
+2. Generate and review a revision (inside the backend container):
 ```bash
-python database/migrations/run_migrations.py
+alembic revision --autogenerate -m "describe the change"
 ```
+3. Restart the backend (migrations run on startup) or run `alembic upgrade head`.
 
 ### Migration History
 
-Migrations are tracked in the `migration_history` table:
-```sql
-SELECT * FROM migration_history ORDER BY applied_at DESC;
+```bash
+alembic history --verbose
+alembic current
 ```
+
+Roll back with `alembic downgrade -1`. Full guide: `docs/architecture/database-migrations.md`.
 
 ## Performance Considerations
 

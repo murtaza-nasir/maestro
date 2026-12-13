@@ -118,15 +118,13 @@ async def startup_event():
             logger.error("Failed to connect to database")
             raise Exception("Database connection failed")
         
-        # Initialize database tables
-        init_db()
-        logger.info("Database initialized successfully")
-        
-        # For PostgreSQL, ensure required extensions are available
-        if os.getenv("DATABASE_URL", "").startswith("postgresql"):
-            from database.init_postgres import ensure_extensions
-            ensure_extensions()
-            
+        # PostgreSQL schema (tables, extensions, indexes) is owned by Alembic and is
+        # migrated by `python -m database.init_postgres` before the server starts.
+        # create_all is only used for the SQLite development path.
+        if not os.getenv("DATABASE_URL", "").startswith("postgresql"):
+            init_db()
+            logger.info("Database initialized successfully")
+
     except Exception as e:
         logger.error(f"Database initialization failed: {e}", exc_info=True)
         # Continue anyway, as tables might already exist

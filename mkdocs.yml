@@ -197,7 +197,9 @@ nav:
       - user-guide/settings/research-config.md
       - user-guide/settings/admin.md
   
-  - Architecture: architecture/index.md
+  - Architecture:
+    - architecture/index.md
+    - Database Migrations: architecture/database-migrations.md
   
   - Example Reports:
     - example-reports/index.md
