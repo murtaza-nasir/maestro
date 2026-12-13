@@ -10,7 +10,9 @@
 # Backend Server
 fastapi>=0.115
 uvicorn[standard]>=0.30
-sqlalchemy>=2.0,<3
+# <2.1: SQLAlchemy 2.1 maps a bare postgresql:// URL to psycopg3, but we ship psycopg2.
+sqlalchemy>=2.0,<2.1
+alembic
 psycopg2-binary
 asyncpg
 bcrypt==4.1.3

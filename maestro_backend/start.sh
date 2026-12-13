@@ -18,20 +18,18 @@ if test_connection():
     sleep 2
 done
 
-# Initialize PostgreSQL database if needed
+# Initialize PostgreSQL database if needed (also runs the Alembic migrations).
+# Do not start the server on a half-initialised schema: exit so the container
+# restarts / reports unhealthy and dependants (doc-processor, nginx) keep waiting.
 if [[ "$DATABASE_URL" == postgresql* ]]; then
     echo "🐘 Initializing PostgreSQL database..."
-    python -m database.init_postgres
-    
-    if [ $? -eq 0 ]; then
+    if python -m database.init_postgres; then
         echo "✅ PostgreSQL initialization completed!"
     else
-        echo "⚠️  PostgreSQL initialization had issues (may be already initialized)"
+        echo "❌ PostgreSQL initialization failed - not starting the server"
+        exit 1
     fi
 fi
-
-# Skip migrations - PostgreSQL schema is managed via SQL files
-echo "📊 Skipping migrations (PostgreSQL schema managed via SQL files)"
 
 # Start the FastAPI server
 echo "🌐 Starting FastAPI server..."

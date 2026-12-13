@@ -12,6 +12,8 @@ aiohttp==3.13.0
     # via fsspec
 aiosignal==1.4.0
     # via aiohttp
+alembic==1.17.0
+    # via -r requirements.txt
 annotated-types==0.7.0
     # via pydantic
 anthropic==0.46.0
@@ -205,6 +207,8 @@ lxml-html-clean==0.4.3
     #   lxml
 lz4==4.4.4
     # via ir-datasets
+mako==1.3.10
+    # via alembic
 markdown==3.9
     # via -r requirements.txt
 markdown-it-py==4.0.0
@@ -216,7 +220,9 @@ markdownify==1.2.0
 marker-pdf==1.10.1
     # via -r requirements.txt
 markupsafe==3.0.3
-    # via jinja2
+    # via
+    #   jinja2
+    #   mako
 mdurl==0.1.2
     # via markdown-it-py
 mpmath==1.3.0
@@ -490,7 +496,9 @@ sniffio==1.3.1
 soupsieve==2.8
     # via beautifulsoup4
 sqlalchemy==2.0.44
-    # via -r requirements.txt
+    # via
+    #   -r requirements.txt
+    #   alembic
 starlette==0.48.0
     # via fastapi
 surya-ocr==0.17.0
@@ -560,6 +568,7 @@ typer==0.19.2
 typing-extensions==4.15.0
     # via
     #   aiosignal
+    #   alembic
     #   anthropic
     #   anyio
     #   beautifulsoup4

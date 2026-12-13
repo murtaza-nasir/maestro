@@ -21,7 +21,8 @@ aiofiles
 psutil
 pytz
 openai>=1.40
-sqlalchemy>=2.0,<3
+sqlalchemy>=2.0,<2.1
+alembic
 tavily-python
 beautifulsoup4
 html2text
