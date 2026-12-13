@@ -104,11 +104,11 @@ Once running, access MAESTRO at:
 - **Web Interface**: http://localhost:3030
 - **API Documentation**: http://localhost:8001/docs
 
-Default login credentials:
+Login credentials:
 - **Username**: admin
-- **Password**: admin123
+- **Password**: the `ADMIN_PASSWORD` value in your `.env` (generated randomly by `setup-env.sh`)
 
-**Important**: Change the default password immediately after first login.
+**Important**: Change the password after first login.
 
 ## Detailed Configuration
 
