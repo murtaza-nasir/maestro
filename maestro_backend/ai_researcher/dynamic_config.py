@@ -246,6 +246,17 @@ def get_searxng_categories(mission_id: Optional[str] = None) -> str:
     return os.getenv("SEARXNG_CATEGORIES", "general")
 
 
+def get_searxng_engines(mission_id: Optional[str] = None) -> str:
+    """Get the comma-separated SearXNG engine list from user settings or environment."""
+    user_settings = get_user_settings()
+    if user_settings:
+        search_settings = user_settings.get("search", {})
+        if search_settings and search_settings.get("searxng_engines"):
+            return search_settings["searxng_engines"]
+
+    return os.getenv("SEARXNG_ENGINES", "google,bing,duckduckgo")
+
+
 def get_search_depth(mission_id: Optional[str] = None) -> str:
     """Get the search depth (standard/advanced) from user settings or environment."""
     # Check user settings first
