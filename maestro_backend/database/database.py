@@ -24,13 +24,16 @@ if DATABASE_URL.startswith("sqlite"):
     logger.warning("Using SQLite database - consider migrating to PostgreSQL for production")
 else:
     # PostgreSQL specific settings
-    # Use QueuePool for proper connection pooling
+    # Use QueuePool for proper connection pooling. Defaults keep this pool plus the async
+    # pool (see async_database.py) and the document processor well below Postgres'
+    # default max_connections=100 (the previous 50 + 30 alone could exhaust it).
     engine = create_engine(
         DATABASE_URL,
-        pool_size=50,  # Increased: Number of persistent connections to handle concurrent operations
-        max_overflow=30,  # Increased: Maximum overflow connections for peak loads
+        pool_size=int(os.getenv("DB_POOL_SIZE", "10")),  # Persistent connections
+        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),  # Extra connections for peak loads
+        pool_timeout=int(os.getenv("DB_POOL_TIMEOUT", "30")),  # Seconds to wait for a free connection
         pool_pre_ping=True,  # Verify connections before using
-        pool_recycle=3600,  # Recycle connections after 1 hour
+        pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "1800")),  # Recycle connections periodically
         echo=False,  # Set to True for SQL query debugging
         future=True,  # Use SQLAlchemy 2.0 style
         connect_args={

@@ -183,6 +183,12 @@ class Document(Base):
     processing_jobs = relationship("DocumentProcessingJob", back_populates="document", cascade="all, delete-orphan")
     chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")
     
+    __table_args__ = (
+        # Upload deduplication looks documents up by (user_id, metadata_->>'file_hash');
+        # without this expression index every upload scans the user's documents
+        sqlalchemy.Index('ix_documents_user_file_hash', user_id, metadata_.op('->>')('file_hash')),
+    )
+    
     def __init__(self, **kwargs):
         # If original_filename is provided but not filename, copy it
         if 'original_filename' in kwargs and 'filename' not in kwargs:

@@ -9,6 +9,7 @@ import queue
 import time 
 import json 
 import asyncio
+import os
 import re
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import models
@@ -38,8 +39,41 @@ logger = logging.getLogger(__name__)
 
 MissionStatus = Literal["planning", "running", "completed", "failed", "paused", "stopped"]
 
+# Statuses after which a mission no longer runs (paused/stopped can be resumed, but nothing is executing)
+TERMINAL_MISSION_STATUSES = ("completed", "failed", "stopped")
+# Persist the full mission context at most this often for high-frequency updates
+# (execution logs, notes, stats); status/phase/report changes are always written immediately.
+CONTEXT_SAVE_INTERVAL_SECONDS = float(os.getenv("MISSION_CONTEXT_SAVE_INTERVAL_SECONDS", "10"))
+# Finished missions idle longer than this are evicted from the in-memory cache (reloaded on demand)
+MISSION_CACHE_IDLE_SECONDS = float(os.getenv("MISSION_CACHE_IDLE_SECONDS", "1800"))
+
 # Global reference to the main event loop for WebSocket updates
 _main_event_loop = None
+
+# Strong references to fire-and-forget tasks so they are not garbage-collected mid-run
+_background_tasks: Set[asyncio.Task] = set()
+
+def _log_task_result(task_or_future, description: str = "background task"):
+    """Done-callback that logs exceptions of fire-and-forget tasks/futures."""
+    try:
+        if task_or_future.cancelled():
+            return
+        exc = task_or_future.exception()
+        if exc is not None:
+            logger.error(f"{description} failed: {exc!r}", exc_info=exc)
+    except Exception:
+        pass
+
+def spawn_background_task(coroutine, description: str = "background task") -> asyncio.Task:
+    """
+    Create a task on the running loop, keep a strong reference until it finishes
+    and log its exception instead of losing it.
+    """
+    task = asyncio.get_running_loop().create_task(coroutine)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    task.add_done_callback(lambda t: _log_task_result(t, description))
+    return task
 
 def set_main_event_loop():
     """Called from the main thread to store the event loop reference."""
@@ -49,13 +83,33 @@ def set_main_event_loop():
         logger.info("Main event loop reference stored for WebSocket updates")
     except RuntimeError:
         logger.warning("No running event loop to store")
+        return
+    # The WebSocket manager and the pooled async DB engine belong to this loop
+    try:
+        from services.websocket_manager import websocket_manager
+        websocket_manager.set_main_loop(_main_event_loop)
+    except Exception as e:
+        logger.warning(f"Could not register main loop with WebSocket manager: {e}")
+    try:
+        from database.async_database import set_pooled_loop
+        set_pooled_loop(_main_event_loop)
+    except Exception as e:
+        logger.warning(f"Could not register main loop with async database: {e}")
+
+def get_main_event_loop() -> Optional[asyncio.AbstractEventLoop]:
+    """Return the main (uvicorn) event loop if it has been registered and is running."""
+    if _main_event_loop is not None and _main_event_loop.is_running():
+        return _main_event_loop
+    return None
 
 def _send_websocket_update(coroutine):
     """
-    Helper function to send WebSocket updates from synchronous context.
-    Uses asyncio.run_coroutine_threadsafe to properly schedule on the main event loop.
+    Schedule a WebSocket update coroutine without waiting for it.
+    On the main loop it becomes a tracked task; from any other thread or event loop
+    (mission threads run their own loops) it is handed to the main loop with
+    asyncio.run_coroutine_threadsafe, so it survives the mission loop closing and
+    never touches the WebSocket manager from a foreign loop.
     """
-    import inspect
     
     # Extract function name and mission_id for logging
     func_name = "unknown"
@@ -67,62 +121,43 @@ def _send_websocket_update(coroutine):
         mission_id = local_vars.get('mission_id', 'unknown')
     
     logger.debug(f"_send_websocket_update called for {func_name} (mission: {mission_id})")
-    
+
     try:
-        # Try to get the running loop
-        loop = asyncio.get_running_loop()
-        # We're already in an async context, just create a task
-        task = asyncio.create_task(coroutine)
-        # Add error handler to log any exceptions
-        def handle_exception(task):
-            if not task.cancelled():
-                exc = task.exception()
-                if exc:
-                    logger.error(f"WebSocket update failed for {func_name}: {exc}")
-                else:
-                    logger.debug(f"WebSocket update completed for {func_name} (mission: {mission_id})")
-        task.add_done_callback(handle_exception)
-        logger.debug(f"WebSocket update task created in async context for {func_name}")
+        current_loop = asyncio.get_running_loop()
     except RuntimeError:
-        # No running loop in current thread - we're in a sync context (background thread)
-        # Need to use the main event loop to send WebSocket updates
-        global _main_event_loop
-        
-        logger.debug(f"In sync context, attempting to send {func_name} update to main loop")
-        
+        current_loop = None
+
+    main_loop = get_main_event_loop()
+    if main_loop is not None and current_loop is not main_loop:
+        # Called from a mission thread/loop (or a plain thread): hand off to the main loop
         try:
-            # First try to use the stored main loop
-            if _main_event_loop and _main_event_loop.is_running():
-                # Use run_coroutine_threadsafe to schedule on the main loop
-                future = asyncio.run_coroutine_threadsafe(coroutine, _main_event_loop)
-                
-                # Add callback to log completion
-                def log_result(fut):
-                    try:
-                        result = fut.result(timeout=0.1)  # Quick check, don't block
-                        logger.debug(f"WebSocket update {func_name} completed successfully (mission: {mission_id})")
-                    except asyncio.TimeoutError:
-                        logger.debug(f"WebSocket update {func_name} scheduled but not yet complete (mission: {mission_id})")
-                    except Exception as e:
-                        logger.error(f"WebSocket update {func_name} failed: {e}")
-                
-                future.add_done_callback(log_result)
-                logger.info(f"WebSocket update {func_name} scheduled on main event loop (mission: {mission_id})")
-            else:
-                logger.warning(f"Main event loop not available for {func_name}, falling back to thread")
-                # Fallback: run in a separate thread with its own loop
-                import threading
-                def run_in_thread():
-                    try:
-                        asyncio.run(coroutine)
-                        logger.info(f"WebSocket update {func_name} sent via new thread (mission: {mission_id})")
-                    except Exception as thread_error:
-                        logger.error(f"WebSocket update {func_name} failed in thread: {thread_error}")
-                
-                thread = threading.Thread(target=run_in_thread, daemon=True)
-                thread.start()
+            future = asyncio.run_coroutine_threadsafe(coroutine, main_loop)
+            future.add_done_callback(lambda fut: _log_task_result(fut, f"WebSocket update {func_name}"))
+            logger.debug(f"WebSocket update {func_name} scheduled on main event loop (mission: {mission_id})")
         except Exception as e:
             logger.error(f"Failed to send WebSocket update {func_name}: {e}")
+        return
+
+    if current_loop is not None:
+        # Already on the main loop (or no main loop registered, e.g. CLI): tracked task
+        spawn_background_task(coroutine, f"WebSocket update {func_name}")
+        logger.debug(f"WebSocket update task created in async context for {func_name}")
+    else:
+        # No running loop and no main loop registered: run it in a short-lived thread
+        logger.warning(f"Main event loop not available for {func_name}, falling back to thread")
+        import threading
+        def run_in_thread():
+            try:
+                asyncio.run(coroutine)
+                logger.debug(f"WebSocket update {func_name} sent via new thread (mission: {mission_id})")
+            except Exception as thread_error:
+                logger.error(f"WebSocket update {func_name} failed in thread: {thread_error}")
+        
+        thread = threading.Thread(target=run_in_thread, daemon=True)
+        thread.start()
+
+# Public name for callers outside this module (API callbacks running in mission threads)
+schedule_websocket_update = _send_websocket_update
 
 # --- New Schema for Execution Log ---
 class ExecutionLogEntry(BaseModel):
@@ -248,49 +283,104 @@ class AsyncContextManager:
         # Per-mission semaphores for concurrency control
         self._mission_semaphores: Dict[str, asyncio.Semaphore] = {}
         self.tracked_calls: Set[str] = set() # Track call IDs to prevent double counting
+        self._tracked_calls_by_mission: Dict[str, Set[str]] = {}  # Lets tracked_calls be pruned per mission
         # --- End NEW State ---
-        
+        # Throttled context persistence: mission_id -> last full-context write (monotonic seconds)
+        self._last_context_save: Dict[str, float] = {}
+        self._dirty_contexts: Set[str] = set()
+        self._deferred_flushes: Set[str] = set()
+        # Cache bookkeeping for lazy loading / eviction of finished missions
+        self._last_access: Dict[str, float] = {}
+        self._last_eviction_check = 0.0
+
         logger.info("AsyncContextManager initialized. Call async_init() to load missions from database.")
 
     async def async_init(self):
-        """Async initialization - load all missions from database."""
+        """Async initialization - load active missions from database (others load on demand)."""
         await self._load_all_missions_from_db()
-    
-    async def _load_all_missions_from_db(self):
-        """Loads all existing missions from the database into the in-memory cache on startup."""
-        async with get_async_db() as db:
-            all_db_missions = await crud.get_all_missions(db)
-            loaded_count = 0
-            for db_mission in all_db_missions:
-                try:
-                    # The mission_context from DB is a dict, convert it back to Pydantic model
-                    if db_mission.mission_context:
-                        # Migrate notes to add missing timestamp fields before validation
-                        migrated_context = self._migrate_mission_context(db_mission.mission_context)
-                        mission_context_model = MissionContext(**migrated_context)
-                        self._missions[db_mission.id] = mission_context_model
-                        loaded_count += 1
-                    else:
-                        # Handle cases where a mission might exist in DB but with no context
-                        # This could be a fallback or recovery mechanism
-                        logger.warning(f"Mission '{db_mission.id}' found in DB but has no context. Creating a default.")
-                        mission_context_model = MissionContext(
-                            mission_id=db_mission.id,
-                            user_request=db_mission.user_request,
-                            status=db_mission.status,
-                            created_at=db_mission.created_at,
-                            updated_at=db_mission.updated_at,
-                            error_info=db_mission.error_info
-                        )
-                        self._missions[db_mission.id] = mission_context_model
-                        loaded_count += 1
 
+    def _context_from_db_row(self, db_mission) -> MissionContext:
+        """Build a MissionContext from a missions table row."""
+        if db_mission.mission_context:
+            # Migrate notes to add missing timestamp fields before validation
+            migrated_context = self._migrate_mission_context(db_mission.mission_context)
+            return MissionContext(**migrated_context)
+        # Handle cases where a mission might exist in DB but with no context
+        logger.warning(f"Mission '{db_mission.id}' found in DB but has no context. Creating a default.")
+        return MissionContext(
+            mission_id=db_mission.id,
+            user_request=db_mission.user_request,
+            status=db_mission.status if db_mission.status in ("planning", "running", "completed", "failed", "paused", "stopped") else "planning",
+            created_at=db_mission.created_at,
+            updated_at=db_mission.updated_at,
+            error_info=db_mission.error_info
+        )
+
+    async def _load_all_missions_from_db(self):
+        """
+        Loads non-finished missions from the database into the in-memory cache on startup.
+        Completed/failed missions are loaded lazily by get_mission_context().
+
+        This also recovers missions left 'running'/'planning' by a previous process:
+        no thread can be executing them after a restart, so they are marked 'stopped'
+        (a status /resume accepts) with a note in metadata.
+        """
+        async with get_async_db() as db:
+            active_db_missions = await crud.get_missions_excluding_statuses(db, ["completed", "failed"])
+            loaded_count = 0
+            recovered = []
+            for db_mission in active_db_missions:
+                try:
+                    mission_context_model = self._context_from_db_row(db_mission)
+                    if mission_context_model.status in ("completed", "failed"):
+                        # Context JSON is authoritative for status; keep finished ones lazy
+                        continue
+                    if self._was_interrupted(mission_context_model):
+                        previous_status = mission_context_model.status
+                        mission_context_model.status = "stopped"
+                        mission_context_model.metadata["interrupted_by_restart"] = {
+                            "previous_status": previous_status,
+                            "detected_at": get_current_time().isoformat(),
+                            "message": "The server restarted while this mission was in progress. Resume it to continue."
+                        }
+                        mission_context_model.update_timestamp()
+                        recovered.append(mission_context_model)
+                    self._missions[db_mission.id] = mission_context_model
+                    loaded_count += 1
                 except ValidationError as e:
                     logger.error(f"Pydantic validation error loading mission '{db_mission.id}' from DB: {e}", exc_info=True)
                 except Exception as e:
                     logger.error(f"Unexpected error loading mission '{db_mission.id}' from DB: {e}", exc_info=True)
-            
-            logger.info(f"Successfully loaded {loaded_count} missions from the database into memory.")
+
+            for mission in recovered:
+                try:
+                    await crud.update_mission_status(db, mission_id=mission.mission_id, status="stopped",
+                                                     error_info="Interrupted by server restart")
+                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
+                    await crud.update_mission_context(db, mission_id=mission.mission_id, mission_context=sanitized_context)
+                except Exception as e:
+                    logger.error(f"Failed to persist restart recovery for mission {mission.mission_id}: {e}", exc_info=True)
+            if recovered:
+                logger.warning(f"Marked {len(recovered)} missions interrupted by a restart as 'stopped': "
+                               f"{[m.mission_id for m in recovered]}")
+
+            logger.info(f"Successfully loaded {loaded_count} active missions from the database into memory.")
+
+    @staticmethod
+    def _was_interrupted(mission: MissionContext) -> bool:
+        """
+        True if a freshly loaded mission was executing when the previous process died.
+        A 'planning' mission that never started (still in the chat/question phase) is left alone.
+        """
+        if mission.status == "running":
+            return True
+        if mission.status == "planning":
+            return bool(
+                mission.execution_phase not in (None, "", "not_started")
+                or mission.execution_log
+                or (mission.metadata or {}).get("status") == "planning"  # set by /start
+            )
+        return False
 
     def _migrate_mission_context(self, context_dict: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -430,9 +520,151 @@ class AsyncContextManager:
         """
         """Retrieves the context for a given mission ID from the in-memory cache."""
         mission = self._missions.get(mission_id)
+        if not mission and mission_id:
+            # Finished missions are not preloaded at startup and may have been evicted
+            mission = self._load_mission_from_db_sync(mission_id)
         if not mission:
             logger.warning(f"Mission context not found in memory for ID: {mission_id}. Returning None.")
+            return None
+        now = time.monotonic()
+        self._last_access[mission_id] = now
+        if now - self._last_eviction_check > 60:
+            self._last_eviction_check = now
+            self._evict_idle_missions(now)
         return mission
+
+    def _load_mission_from_db_sync(self, mission_id: str) -> Optional[MissionContext]:
+        """
+        Load one mission into the cache with a short synchronous primary-key query.
+        Kept synchronous because many callers use get_mission_context() from sync code.
+        """
+        try:
+            from database.database import SessionLocal
+            from database import crud as sync_crud
+            db = SessionLocal()
+            try:
+                db_mission = sync_crud.get_mission_by_id(db, mission_id)
+                if not db_mission:
+                    return None
+                mission = self._context_from_db_row(db_mission)
+            finally:
+                db.close()
+        except Exception as e:
+            logger.error(f"Failed to load mission {mission_id} from database: {e}", exc_info=True)
+            return None
+        # Another thread may have loaded it meanwhile; keep the first instance
+        return self._missions.setdefault(mission_id, mission)
+
+    def _evict_idle_missions(self, now: float):
+        """Drop finished missions that have not been accessed for MISSION_CACHE_IDLE_SECONDS."""
+        try:
+            from ai_researcher.agentic_layer.controller.utils.mission_lifecycle import get_lifecycle_manager
+            running = get_lifecycle_manager().get_running_missions()
+        except Exception:
+            running = set()
+        for mission_id, mission in list(self._missions.items()):
+            if (mission.status in TERMINAL_MISSION_STATUSES
+                    and mission_id not in running
+                    and mission_id not in self._dirty_contexts
+                    and mission_id not in self._deferred_flushes
+                    and now - self._last_access.get(mission_id, now) > MISSION_CACHE_IDLE_SECONDS):
+                self._missions.pop(mission_id, None)
+                self._last_access.pop(mission_id, None)
+                self._last_context_save.pop(mission_id, None)
+                self._mission_semaphores.pop(mission_id, None)
+                logger.debug(f"Evicted idle finished mission {mission_id} from memory")
+
+    # --- Context persistence ---
+
+    async def _write_context(self, mission_id: str, mission: MissionContext, db=None):
+        """Write the full mission context to the database and mark it clean."""
+        # Mark clean before dumping so concurrent changes made after the dump re-dirty it
+        self._dirty_contexts.discard(mission_id)
+        self._last_context_save[mission_id] = time.monotonic()
+        try:
+            sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
+            if db is not None:
+                await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+            else:
+                async with get_async_db() as session:
+                    await crud.update_mission_context(session, mission_id=mission_id, mission_context=sanitized_context)
+        except BaseException:
+            self._dirty_contexts.add(mission_id)
+            raise
+
+    async def _save_context_throttled(self, mission_id: str, mission: MissionContext):
+        """
+        Persist the context for high-frequency updates (logs, notes, stats) at most once per
+        CONTEXT_SAVE_INTERVAL_SECONDS. Skipped writes are flushed by a deferred save on the
+        main loop, by the next immediate write (status/phase/report), and by flush_all_contexts().
+        """
+        last = self._last_context_save.get(mission_id, 0.0)
+        if time.monotonic() - last >= CONTEXT_SAVE_INTERVAL_SECONDS:
+            try:
+                await self._write_context(mission_id, mission)
+            except Exception as e:
+                logger.error(f"Database error saving context for mission {mission_id}: {e}", exc_info=True)
+                self._schedule_deferred_flush(mission_id)
+            return
+        self._dirty_contexts.add(mission_id)
+        self._schedule_deferred_flush(mission_id)
+
+    def _schedule_deferred_flush(self, mission_id: str):
+        """Ensure a pending context write runs soon, even if the mission's own loop has closed."""
+        if mission_id in self._deferred_flushes:
+            return
+        self._deferred_flushes.add(mission_id)
+        coro = self._deferred_flush(mission_id)
+        main_loop = get_main_event_loop()
+        try:
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if main_loop is not None and current_loop is not main_loop:
+                future = asyncio.run_coroutine_threadsafe(coro, main_loop)
+                future.add_done_callback(lambda fut: _log_task_result(fut, f"Deferred context save for {mission_id}"))
+            elif current_loop is not None:
+                spawn_background_task(coro, f"Deferred context save for {mission_id}")
+            else:
+                coro.close()
+                self._deferred_flushes.discard(mission_id)
+        except Exception as e:
+            coro.close()
+            self._deferred_flushes.discard(mission_id)
+            logger.error(f"Could not schedule deferred context save for mission {mission_id}: {e}")
+
+    async def _deferred_flush(self, mission_id: str):
+        try:
+            await asyncio.sleep(CONTEXT_SAVE_INTERVAL_SECONDS)
+        finally:
+            self._deferred_flushes.discard(mission_id)
+        await self.flush_mission_context(mission_id)
+
+    async def flush_mission_context(self, mission_id: str):
+        """Write the mission context now if it has unsaved changes."""
+        if mission_id not in self._dirty_contexts:
+            return
+        mission = self._missions.get(mission_id)
+        if not mission:
+            self._dirty_contexts.discard(mission_id)
+            return
+        try:
+            await self._write_context(mission_id, mission)
+        except Exception as e:
+            logger.error(f"Database error flushing context for mission {mission_id}: {e}", exc_info=True)
+
+    async def flush_all_contexts(self):
+        """Write every context with unsaved changes (used at shutdown)."""
+        for mission_id in list(self._dirty_contexts):
+            await self.flush_mission_context(mission_id)
+
+    def cleanup_mission_runtime_state(self, mission_id: str):
+        """Release per-mission caches once a mission has stopped executing."""
+        self.cleanup_mission_document_cache(mission_id)
+        calls = self._tracked_calls_by_mission.pop(mission_id, None)
+        if calls:
+            self.tracked_calls.difference_update(calls)
     
     def remove_mission_from_memory(self, mission_id: str) -> bool:
         """
@@ -455,7 +687,11 @@ class AsyncContextManager:
             # Cancel any async tasks
             from ai_researcher.agentic_layer.controller.utils.async_task_manager import get_task_manager
             task_manager = get_task_manager()
-            asyncio.create_task(task_manager.cancel_mission_tasks(mission_id))
+            spawn_background_task(task_manager.cancel_mission_tasks(mission_id), f"Cancel tasks of mission {mission_id}")
+            self.cleanup_mission_runtime_state(mission_id)
+            self._dirty_contexts.discard(mission_id)
+            self._last_access.pop(mission_id, None)
+            self._last_context_save.pop(mission_id, None)
             
             # Stop the mission thread/loop
             from ai_researcher.agentic_layer.controller.utils.mission_lifecycle import get_lifecycle_manager
@@ -481,12 +717,13 @@ class AsyncContextManager:
             if status in ["completed", "failed"] and mission_id in self._mission_semaphores:
                 del self._mission_semaphores[mission_id]
                 logger.info(f"Cleaned up semaphore for {status} mission {mission_id}")
-            
+            if status in TERMINAL_MISSION_STATUSES:
+                self.cleanup_mission_runtime_state(mission_id)
+
             async with get_async_db() as db:
                 try:
                     await crud.update_mission_status(db, mission_id=mission_id, status=status, error_info=error_info)
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     logger.info(f"Updated mission '{mission_id}' status to '{status}' in DB.")
                     
                     # Send WebSocket update to frontend
@@ -521,8 +758,7 @@ class AsyncContextManager:
             # Save to database
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     logger.info(f"Updated mission {mission_id} to phase: {phase}")
                 except Exception as e:
                     logger.error(f"Failed to update execution phase in database: {e}")
@@ -538,8 +774,7 @@ class AsyncContextManager:
                 # Save to database
                 async with get_async_db() as db:
                     try:
-                        sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                        await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                        await self._write_context(mission_id, mission, db)
                         logger.info(f"Marked phase '{phase}' as completed for mission {mission_id}")
                     except Exception as e:
                         logger.error(f"Failed to mark phase as completed in database: {e}")
@@ -642,8 +877,7 @@ class AsyncContextManager:
             
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     logger.debug(f"Saved checkpoint for phase '{phase}' in mission {mission_id}")
                 except Exception as e:
                     logger.error(f"Failed to save phase checkpoint: {e}", exc_info=True)
@@ -666,8 +900,7 @@ class AsyncContextManager:
             async with get_async_db() as db:
                 try:
                     # Persist the entire updated context
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     # Also update the status explicitly in the main mission table
                     await crud.update_mission_status(db, mission_id=mission_id, status="running")
                     logger.info(f"Stored plan and updated context for mission '{mission_id}' in DB.")
@@ -694,8 +927,7 @@ class AsyncContextManager:
             
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     logger.info(f"Stored result for step '{step_id}' in mission '{mission_id}' and updated DB.")
                 except Exception as e:
                     logger.error(f"Database error storing step result for mission {mission_id}: {e}", exc_info=True)
@@ -721,8 +953,7 @@ class AsyncContextManager:
             
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     logger.info(f"Stored report section '{section_id}' for mission '{mission_id}' and updated DB.")
                     
                     # Send WebSocket update for draft
@@ -746,13 +977,13 @@ class AsyncContextManager:
             mission.final_report = report_text
             mission.status = "completed"  # Mark as completed
             mission.update_timestamp()
+            self.cleanup_mission_runtime_state(mission_id)
             
             async with get_async_db() as db:
                 try:
                     # Update mission status and context
                     await crud.update_mission_status(db, mission_id=mission_id, status="completed")
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     
                     # Create a versioned research report
                     # Use synchronous database session for the CRUD operation
@@ -824,8 +1055,7 @@ class AsyncContextManager:
             
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     logger.debug(f"Updated writing suggestions for mission {mission_id} with {len(suggestions)} suggestions.")
                 except Exception as e:
                     logger.error(f"Error updating writing suggestions in DB: {e}")
@@ -853,39 +1083,21 @@ class AsyncContextManager:
             # Process note for auto-created document group if enabled
             await self._process_note_for_document_group(mission_id, note)
             
-            async with get_async_db() as db:
-                try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
-                    logger.debug(f"Added note {note.note_id} to mission {mission_id} and updated DB.")
-                except Exception as e:
-                    logger.error(f"Database error adding note for mission {mission_id}: {e}", exc_info=True)
+            # Throttled: notes arrive in bursts and each write rewrites the whole context
+            await self._save_context_throttled(mission_id, mission)
+            logger.debug(f"Added note {note.note_id} to mission {mission_id}.")
             
             # Send WebSocket update for note
             try:
                 # Import and use the transformation function for consistency
                 from api.missions import transform_note_for_frontend
-                import asyncio
                 
-                # Check if we're in an async context or not
-                try:
-                    loop = asyncio.get_running_loop()
-                    # We're in an async context, schedule the coroutine
-                    async def send_note_update():
-                        note_dict = await transform_note_for_frontend(note)
-                        await send_notes_update(mission_id, [note_dict], "append")
-                    asyncio.ensure_future(send_note_update())
-                    logger.info(f"Scheduled note update via WebSocket for mission '{mission_id}' (1 note).")
-                except RuntimeError:
-                    # No running loop, we're in a sync context
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    try:
-                        note_dict = loop.run_until_complete(transform_note_for_frontend(note))
-                    finally:
-                        loop.close()
-                    _send_websocket_update(send_notes_update(mission_id, [note_dict], "append"))
-                    logger.info(f"Sent note update via WebSocket for mission '{mission_id}' (1 note).")
+                async def send_note_update():
+                    note_dict = await transform_note_for_frontend(note)
+                    await send_notes_update(mission_id, [note_dict], "append")
+                # Runs on the main loop (tracked, exceptions logged) rather than the mission loop
+                _send_websocket_update(send_note_update())
+                logger.info(f"Scheduled note update via WebSocket for mission '{mission_id}' (1 note).")
             except Exception as ws_error:
                 logger.error(f"Failed to send note update via WebSocket for mission {mission_id}: {ws_error}")
         else:
@@ -912,44 +1124,23 @@ class AsyncContextManager:
                             logger.info(f"Processing web note {note.note_id}: fetched_full_content={has_full}, source={note.source_id if hasattr(note, 'source_id') else 'unknown'}")
                 await self._process_note_for_document_group(mission_id, note)
             
-            async with get_async_db() as db:
-                try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
-                    logger.info(f"Added {len(notes)} notes to mission {mission_id} and updated DB.")
-                except Exception as e:
-                    logger.error(f"Database error adding notes for mission {mission_id}: {e}", exc_info=True)
+            # Throttled: notes arrive in bursts and each write rewrites the whole context
+            await self._save_context_throttled(mission_id, mission)
+            logger.info(f"Added {len(notes)} notes to mission {mission_id}.")
             
             # Send WebSocket update for notes
             try:
                 # Import and use the transformation function for consistency
                 from api.missions import transform_note_for_frontend
-                import asyncio
                 
-                # Check if we're in an async context or not
-                try:
-                    loop = asyncio.get_running_loop()
-                    # We're in an async context, schedule the coroutine
-                    async def send_notes_update_async():
-                        tasks = [transform_note_for_frontend(note) for note in notes]
-                        notes_list = await asyncio.gather(*tasks)
-                        await send_notes_update(mission_id, notes_list, "append")
-                    asyncio.ensure_future(send_notes_update_async())
-                    logger.info(f"Scheduled notes update via WebSocket for mission '{mission_id}' ({len(notes)} notes).")
-                except RuntimeError:
-                    # No running loop, we're in a sync context
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    try:
-                        # Transform all notes asynchronously
-                        async def transform_all_notes():
-                            tasks = [transform_note_for_frontend(note) for note in notes]
-                            return await asyncio.gather(*tasks)
-                        notes_list = loop.run_until_complete(transform_all_notes())
-                    finally:
-                        loop.close()
-                    _send_websocket_update(send_notes_update(mission_id, notes_list, "append"))
-                    logger.info(f"Sent notes update via WebSocket for mission '{mission_id}' ({len(notes)} notes).")
+                notes_snapshot = list(notes)
+                async def send_notes_update_async():
+                    tasks = [transform_note_for_frontend(note) for note in notes_snapshot]
+                    notes_list = await asyncio.gather(*tasks)
+                    await send_notes_update(mission_id, notes_list, "append")
+                # Runs on the main loop (tracked, exceptions logged) rather than the mission loop
+                _send_websocket_update(send_notes_update_async())
+                logger.info(f"Scheduled notes update via WebSocket for mission '{mission_id}' ({len(notes)} notes).")
             except Exception as ws_error:
                 logger.error(f"Failed to send notes update via WebSocket for mission {mission_id}: {ws_error}")
         else:
@@ -978,8 +1169,7 @@ class AsyncContextManager:
                 mission.update_timestamp()
                 async with get_async_db() as db:
                     try:
-                        sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                        await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                        await self._write_context(mission_id, mission, db)
                         logger.info(f"Removed {removed_count} notes from mission {mission_id} and updated DB.")
                     except Exception as e:
                         logger.error(f"Database error removing notes for mission {mission_id}: {e}", exc_info=True)
@@ -1000,8 +1190,7 @@ class AsyncContextManager:
                 
                 async with get_async_db() as db:
                     try:
-                        sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                        await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                        await self._write_context(mission_id, mission, db)
                         logger.debug(f"Updated scratchpad for mission {mission_id} and updated DB.")
                         
                         # Send WebSocket update for scratchpad
@@ -1042,8 +1231,7 @@ class AsyncContextManager:
             
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                     logger.debug(f"Updated metadata for mission {mission_id} with keys: {list(metadata_update.keys())} and updated DB.")
                 except Exception as e:
                     logger.error(f"Database error updating metadata for mission {mission_id}: {e}", exc_info=True)
@@ -1135,115 +1323,93 @@ class AsyncContextManager:
             mission.update_timestamp()
             logger.info(f"Logged execution step for mission {mission_id}: Agent={agent_name}, Action={action}, Status={status}")
 
-            # Persist the log entry to the database using the new execution logs table
+            # Persist the log entry to the database using the new execution logs table.
+            # (The insert fails on the mission_id foreign key if the mission does not exist.)
             async with get_async_db() as db:
                 try:
-                    # Get the mission without user constraint to get the user_id
-                    mission_db = await crud.get_mission(db, mission_id=mission_id)
-                    if mission_db:
-                        # Extract cost and token information from model_details
-                        cost = None
-                        prompt_tokens = None
-                        completion_tokens = None
-                        native_tokens = None
-                        
-                        if log_entry.model_details:
-                            cost = log_entry.model_details.get('cost')
-                            prompt_tokens = log_entry.model_details.get('prompt_tokens')
-                            completion_tokens = log_entry.model_details.get('completion_tokens')
-                            native_tokens = log_entry.model_details.get('native_total_tokens')
-                            
-                            # Also try alternative field names that might be used
-                            if cost is None:
-                                cost = log_entry.model_details.get('total_cost')
-                            if native_tokens is None:
-                                native_tokens = log_entry.model_details.get('total_tokens')
-                        
-                        # Debug logging to see what we're actually saving
-                        logger.debug(f"Saving execution log to DB for mission {mission_id}:")
-                        logger.debug(f"  - cost: {cost} (from model_details: {log_entry.model_details.get('cost') if log_entry.model_details else 'N/A'})")
-                        logger.debug(f"  - prompt_tokens: {prompt_tokens}")
-                        logger.debug(f"  - completion_tokens: {completion_tokens}")
-                        logger.debug(f"  - native_tokens: {native_tokens}")
-                        logger.debug(f"  - model_details keys: {list(log_entry.model_details.keys()) if log_entry.model_details else 'None'}")
-                        
-                        # Get chat to get user_id
-                        chat = await crud.get_chat(db, chat_id=mission_db.chat_id, user_id=1)  # Need to get user_id properly
-                        user_id = chat.user_id if chat else 1
-                        
-                        # Sanitize all JSONB fields before saving to database
-                        sanitized_full_input = sanitize_for_jsonb(log_entry.full_input) if log_entry.full_input else None
-                        sanitized_full_output = sanitize_for_jsonb(log_entry.full_output) if log_entry.full_output else None
-                        sanitized_model_details = sanitize_for_jsonb(log_entry.model_details) if log_entry.model_details else None
-                        sanitized_tool_calls = sanitize_for_jsonb(log_entry.tool_calls) if log_entry.tool_calls else None
-                        sanitized_file_interactions = sanitize_for_jsonb(log_entry.file_interactions) if log_entry.file_interactions else None
-                        
-                        # Create execution log entry in database - matching sync version signature
-                        await crud.create_execution_log(
-                            db=db,
-                            mission_id=mission_id,
-                            timestamp=log_entry.timestamp,
-                            agent_name=log_entry.agent_name,
-                            action=log_entry.action,
-                            input_summary=log_entry.input_summary,
-                            output_summary=log_entry.output_summary,
-                            status=log_entry.status,
-                            error_message=log_entry.error_message,
-                            full_input=sanitized_full_input,
-                            full_output=sanitized_full_output,
-                            model_details=sanitized_model_details,
-                            tool_calls=sanitized_tool_calls,
-                            file_interactions=sanitized_file_interactions,
-                            cost=cost,
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=completion_tokens,
-                            native_tokens=native_tokens
-                        )
-                        logger.debug(f"Persisted execution log entry to database for mission {mission_id}")
-                    else:
-                        logger.error(f"Could not find mission {mission_id} in database to persist execution log")
+                    # Extract cost and token information from model_details
+                    cost = None
+                    prompt_tokens = None
+                    completion_tokens = None
+                    native_tokens = None
                     
-                    # Also update the mission context (for backward compatibility)
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    if log_entry.model_details:
+                        cost = log_entry.model_details.get('cost')
+                        prompt_tokens = log_entry.model_details.get('prompt_tokens')
+                        completion_tokens = log_entry.model_details.get('completion_tokens')
+                        native_tokens = log_entry.model_details.get('native_total_tokens')
+                        
+                        # Also try alternative field names that might be used
+                        if cost is None:
+                            cost = log_entry.model_details.get('total_cost')
+                        if native_tokens is None:
+                            native_tokens = log_entry.model_details.get('total_tokens')
+                    
+                    logger.debug(f"Saving execution log to DB for mission {mission_id}: cost={cost}, "
+                                 f"prompt_tokens={prompt_tokens}, completion_tokens={completion_tokens}, native_tokens={native_tokens}")
+                    
+                    # The detailed fields were already made serializable and sanitized above
+                    await crud.create_execution_log(
+                        db=db,
+                        mission_id=mission_id,
+                        timestamp=log_entry.timestamp,
+                        agent_name=log_entry.agent_name,
+                        action=log_entry.action,
+                        input_summary=log_entry.input_summary,
+                        output_summary=log_entry.output_summary,
+                        status=log_entry.status,
+                        error_message=log_entry.error_message,
+                        full_input=log_entry.full_input,
+                        full_output=log_entry.full_output,
+                        model_details=log_entry.model_details,
+                        tool_calls=log_entry.tool_calls,
+                        file_interactions=log_entry.file_interactions,
+                        cost=cost,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        native_tokens=native_tokens
+                    )
+                    logger.debug(f"Persisted execution log entry to database for mission {mission_id}")
                 except Exception as e:
                     logger.error(f"Database error saving execution log for mission {mission_id}: {e}", exc_info=True)
             
-            # ALWAYS send WebSocket update for execution log
-            # Even if callback is provided, we send the update directly to ensure it's not lost
-            try:
-                # Convert log entry to dict for WebSocket
-                log_dict = {
-                    "log_id": log_entry.log_id,  # Include the unique log ID
-                    "timestamp": log_entry.timestamp.isoformat() if hasattr(log_entry.timestamp, 'isoformat') else str(log_entry.timestamp),
-                    "agent_name": log_entry.agent_name,
-                    "message": log_entry.action,
-                    "action": log_entry.action,
-                    "input_summary": log_entry.input_summary,
-                    "output_summary": log_entry.output_summary,
-                    "status": log_entry.status,
-                    "error_message": log_entry.error_message,
-                    "full_input": log_entry.full_input,
-                    "full_output": log_entry.full_output,
-                    "model_details": log_entry.model_details,
-                    "tool_calls": log_entry.tool_calls,
-                    "file_interactions": log_entry.file_interactions
-                }
-                _send_websocket_update(send_logs_update(mission_id, [log_dict], "append"))
-                logger.debug(f"Sent execution log update via WebSocket for mission '{mission_id}'.")
-            except Exception as ws_error:
-                logger.error(f"Failed to send execution log update via WebSocket for mission {mission_id}: {ws_error}")
-
-            # Call the callback function if provided, passing the queue and log entry
+            # The context copy of execution_log is kept for backward compatibility, but rewriting
+            # the whole context on every log line is O(n^2); persist it on a throttle instead.
+            await self._save_context_throttled(mission_id, mission)
+            
             if update_callback and log_queue is not None:
+                # The caller's callback is the single delivery path (it formats the entry for the
+                # frontend and sends it); sending here as well delivered every log twice.
                 try:
                     logger.debug(f"Sending log entry '{log_entry.action}' for agent '{log_entry.agent_name}' to frontend via WebSocket.")
-                    # Pass a deep copy to avoid potential issues if the callback modifies the entry
-                    update_callback(log_queue, log_entry.model_copy(deep=True))
+                    update_callback(log_queue, log_entry)
                 except Exception as cb_e:
                     logger.error(f"Error executing update callback for mission {mission_id}: {cb_e}", exc_info=True)
-            elif update_callback and log_queue is None:
-                 logger.warning(f"log_execution_step called with update_callback but no log_queue for mission {mission_id}. Callback skipped.")
+            else:
+                if update_callback and log_queue is None:
+                    logger.warning(f"log_execution_step called with update_callback but no log_queue for mission {mission_id}. Callback skipped.")
+                try:
+                    # Convert log entry to dict for WebSocket
+                    log_dict = {
+                        "log_id": log_entry.log_id,  # Include the unique log ID
+                        "timestamp": log_entry.timestamp.isoformat() if hasattr(log_entry.timestamp, 'isoformat') else str(log_entry.timestamp),
+                        "agent_name": log_entry.agent_name,
+                        "message": log_entry.action,
+                        "action": log_entry.action,
+                        "input_summary": log_entry.input_summary,
+                        "output_summary": log_entry.output_summary,
+                        "status": log_entry.status,
+                        "error_message": log_entry.error_message,
+                        "full_input": log_entry.full_input,
+                        "full_output": log_entry.full_output,
+                        "model_details": log_entry.model_details,
+                        "tool_calls": log_entry.tool_calls,
+                        "file_interactions": log_entry.file_interactions
+                    }
+                    _send_websocket_update(send_logs_update(mission_id, [log_dict], "append"))
+                    logger.debug(f"Sent execution log update via WebSocket for mission '{mission_id}'.")
+                except Exception as ws_error:
+                    logger.error(f"Failed to send execution log update via WebSocket for mission {mission_id}: {ws_error}")
         else:
             logger.error(f"Cannot log execution step for non-existent mission ID: {mission_id}")
 
@@ -1261,8 +1427,7 @@ class AsyncContextManager:
                 
                 async with get_async_db() as db:
                     try:
-                        sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                        await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                        await self._write_context(mission_id, mission, db)
                         logger.info(f"Added goal '{new_goal.goal_id}' to mission {mission_id} and updated DB.")
                         
                         # Send WebSocket update for goal pad
@@ -1314,8 +1479,7 @@ class AsyncContextManager:
         if should_update_db:
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                 except Exception as e:
                     logger.error(f"Database error updating goal status for mission {mission_id}: {e}", exc_info=True)
         
@@ -1349,8 +1513,7 @@ class AsyncContextManager:
         if should_update_db:
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                 except Exception as e:
                     logger.error(f"Database error editing goal text for mission {mission_id}: {e}", exc_info=True)
 
@@ -1390,8 +1553,7 @@ class AsyncContextManager:
 
                 async with get_async_db() as db:
                     try:
-                        sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                        await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                        await self._write_context(mission_id, mission, db)
                         logger.info(f"Added thought '{new_thought.thought_id}' from agent '{agent_name}' to mission {mission_id} and updated DB.")
                         
                         # Send WebSocket update for thought pad
@@ -1501,8 +1663,10 @@ class AsyncContextManager:
         }
         # Schedule the async update
         try:
-            loop = asyncio.get_running_loop()
-            asyncio.create_task(self.update_mission_stats(mission_id, model_details, log_queue, update_callback, force_update=True))
+            spawn_background_task(
+                self.update_mission_stats(mission_id, model_details, log_queue, update_callback, force_update=True),
+                f"Web search stats update for mission {mission_id}"
+            )
         except RuntimeError:
             # We're in a sync context, run it in a thread
             import threading
@@ -1542,6 +1706,7 @@ class AsyncContextManager:
 
         if call_id:
             self.tracked_calls.add(call_id)
+            self._tracked_calls_by_mission.setdefault(mission_id, set()).add(call_id)
 
         cost = model_details.get("cost")
         prompt_tokens = model_details.get("prompt_tokens")
@@ -1650,28 +1815,10 @@ class AsyncContextManager:
             mission.total_web_searches = stats["total_web_search_calls"]
             mission.update_timestamp()
             
-            # Persist to database asynchronously
-            # logger.info(f"COST_DB_UPDATE: Saving stats to DB for mission {mission_id}: Cost=${stats['total_cost']:.6f}")
-            async def save_stats_to_db():
-                async with get_async_db() as db:
-                    try:
-                        sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                        await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
-                        # logger.info(f"COST_DB_UPDATE: Successfully saved stats to database for mission {mission_id}: Total Cost=${stats['total_cost']:.6f}")
-                    except Exception as e:
-                        logger.error(f"COST_DB_UPDATE: Failed to save stats to database for mission {mission_id}: {e}", exc_info=True)
-            
-            # Schedule the database update
-            try:
-                loop = asyncio.get_running_loop()
-                asyncio.create_task(save_stats_to_db())
-            except RuntimeError:
-                # We're in a sync context, need to run it differently
-                import threading
-                def run_async_save():
-                    asyncio.run(save_stats_to_db())
-                thread = threading.Thread(target=run_async_save, daemon=True)
-                thread.start()
+            # Persist without blocking the caller: stats change on every LLM call, so the
+            # context write is deferred and coalesced (at most once per save interval)
+            self._dirty_contexts.add(mission_id)
+            self._schedule_deferred_flush(mission_id)
 
         if log_queue and update_callback and (
             cost_increment > 0 or prompt_increment > 0 or completion_increment > 0 or
@@ -1741,10 +1888,41 @@ class AsyncContextManager:
             
             # Mark as processed
             self._processed_documents_per_mission[mission_id].add(source_key)
-            
+
+            # The database and file work below is synchronous; keep it off the event loop
+            await asyncio.to_thread(self._process_note_for_document_group_sync, mission_id, note, group_id)
+        except Exception as e:
+            logger.error(f"Error processing note for document group: {e}", exc_info=True)
+
+    @staticmethod
+    def _mission_owner_id(db, mission_id: str) -> Optional[int]:
+        """User id owning a mission (via its chat), in a single query."""
+        from database import models
+        row = db.query(models.Chat.user_id).join(
+            models.Mission, models.Mission.chat_id == models.Chat.id
+        ).filter(models.Mission.id == mission_id).first()
+        return row[0] if row else None
+
+    @staticmethod
+    def _document_in_group(db, group_id: str, doc_id: str) -> bool:
+        """EXISTS check on the association table instead of loading every document of the group."""
+        from sqlalchemy import exists, and_
+        from database.models import document_group_association
+        return db.query(exists().where(and_(
+            document_group_association.c.document_group_id == group_id,
+            document_group_association.c.document_id == doc_id
+        ))).scalar()
+
+    def _process_note_for_document_group_sync(self, mission_id: str, note: Note, group_id: str):
+        """Synchronous part of _process_note_for_document_group (runs in a worker thread)."""
+        try:
+            source_type = note.source_type if hasattr(note, 'source_type') else None
+            source_id = note.source_id if hasattr(note, 'source_id') else None
+
             # Import database modules
             from database.database import get_db
             from database import crud, models
+            from database.models import document_group_association
             import hashlib
             import uuid as uuid_lib
             
@@ -1781,18 +1959,10 @@ class AsyncContextManager:
                             
                             # Get user_id from the mission's chat
                             # We need to query the mission directly without user_id filter since we don't have it yet
-                            mission_db = db.query(models.Mission).filter(models.Mission.id == mission_id).first()
-                            if not mission_db:
-                                logger.error(f"Mission {mission_id} not found in database")
+                            user_id = self._mission_owner_id(db, mission_id)
+                            if user_id is None:
+                                logger.error(f"Mission {mission_id} (or its chat) not found in database")
                                 return
-                            
-                            # Get the chat to find the user_id
-                            chat_db = db.query(models.Chat).filter(models.Chat.id == mission_db.chat_id).first()
-                            if not chat_db:
-                                logger.error(f"Chat {mission_db.chat_id} not found in database")
-                                return
-                            
-                            user_id = chat_db.user_id
                             
                             # Check if document already exists
                             existing_doc = crud.get_document(db, doc_id=doc_id, user_id=user_id)
@@ -1861,7 +2031,9 @@ class AsyncContextManager:
                                 # Add to document group
                                 document_group = crud.get_document_group(db, group_id=group_id, user_id=user_id)
                                 if document_group:
-                                    document_group.documents.append(web_doc)
+                                    db.flush()  # Insert the document row before the association row
+                                    db.execute(document_group_association.insert().values(
+                                        document_id=doc_id, document_group_id=group_id))
                                     logger.info(f"Added new web document {doc_id} to document group {group_id}")
                                 
                                 db.commit()
@@ -1874,8 +2046,9 @@ class AsyncContextManager:
                                 document_group = crud.get_document_group(db, group_id=group_id, user_id=user_id)
                                 if document_group:
                                     # Check if document is already in the group
-                                    if existing_doc not in document_group.documents:
-                                        document_group.documents.append(existing_doc)
+                                    if not self._document_in_group(db, group_id, doc_id):
+                                        db.execute(document_group_association.insert().values(
+                                            document_id=doc_id, document_group_id=group_id))
                                         db.commit()
                                         logger.info(f"Added existing web document {doc_id} to document group {group_id}")
                                     else:
@@ -1908,16 +2081,9 @@ class AsyncContextManager:
                     try:
                         # Get user_id from the mission's chat
                         # We need to query the mission directly without user_id filter since we don't have it yet
-                        mission_db = db.query(models.Mission).filter(models.Mission.id == mission_id).first()
-                        if not mission_db:
+                        user_id = self._mission_owner_id(db, mission_id)
+                        if user_id is None:
                             return
-                        
-                        # Get the chat to find the user_id
-                        chat_db = db.query(models.Chat).filter(models.Chat.id == mission_db.chat_id).first()
-                        if not chat_db:
-                            return
-                        
-                        user_id = chat_db.user_id
                         
                         # Get the document and add to group
                         document = crud.get_document(db, doc_id=doc_id, user_id=user_id)
@@ -1925,8 +2091,9 @@ class AsyncContextManager:
                             document_group = crud.get_document_group(db, group_id=group_id, user_id=user_id)
                             if document_group:
                                 # Check if document is already in the group
-                                if document not in document_group.documents:
-                                    document_group.documents.append(document)
+                                if not self._document_in_group(db, group_id, document.id):
+                                    db.execute(document_group_association.insert().values(
+                                        document_id=document.id, document_group_id=group_id))
                                     db.commit()
                                     logger.info(f"Added document {doc_id} to document group {group_id}")
                                 else:
@@ -1974,7 +2141,6 @@ class AsyncContextManager:
             # Also persist to database
             async with get_async_db() as db:
                 try:
-                    sanitized_context = sanitize_for_jsonb(mission.model_dump(mode='json'))
-                    await crud.update_mission_context(db, mission_id=mission_id, mission_context=sanitized_context)
+                    await self._write_context(mission_id, mission, db)
                 except Exception as e:
                     logger.error(f"Database error updating phase display for mission {mission_id}: {e}", exc_info=True)

@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request, Response, Query, Body
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 import pypandoc
 import io
@@ -23,7 +24,7 @@ from database.database import SessionLocal, get_db
 from database.async_database import get_async_db_session
 from database import crud, async_crud, models
 from database.models import User
-from ai_researcher.agentic_layer.async_context_manager import AsyncContextManager, set_main_event_loop
+from ai_researcher.agentic_layer.async_context_manager import AsyncContextManager, set_main_event_loop, schedule_websocket_update
 from ai_researcher.agentic_layer.schemas.notes import Note
 from ai_researcher.agentic_layer.agent_controller import AgentController
 from ai_researcher import config
@@ -46,9 +47,43 @@ class CreateDocumentGroupRequest(BaseModel):
     include_database_documents: bool = Field(True, description="Include documents from the document database")
     group_name: Optional[str] = Field(None, description="Custom name for the document group")
 
-async def transform_note_for_frontend_batch(note, code_to_filename: dict) -> dict:
+_UUID_RE = None
+
+def _looks_like_uuid(value) -> bool:
+    global _UUID_RE
+    if _UUID_RE is None:
+        import re
+        _UUID_RE = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', re.IGNORECASE)
+    return bool(value) and isinstance(value, str) and bool(_UUID_RE.match(value))
+
+def _fetch_document_titles(doc_ids: List[str]) -> Dict[str, str]:
+    """
+    One query for the display titles of many documents (metadata title, then original
+    filename, then filename). Synchronous: call it via run_in_threadpool.
+    """
+    if not doc_ids:
+        return {}
+    from database.models import Document
+    db = SessionLocal()
+    try:
+        rows = db.query(Document.id, Document.metadata_, Document.original_filename, Document.filename).filter(
+            Document.id.in_(list(set(doc_ids)))
+        ).all()
+    finally:
+        db.close()
+    titles = {}
+    for doc_id, metadata, original_filename, filename in rows:
+        if metadata and metadata.get('title'):
+            titles[str(doc_id)] = metadata['title']
+        else:
+            titles[str(doc_id)] = original_filename or filename or "Unknown Document"
+    return titles
+
+async def transform_note_for_frontend_batch(note, code_to_filename: dict, doc_titles: Optional[Dict[str, str]] = None) -> dict:
     """
     Optimized version of transform_note_for_frontend that uses pre-fetched filename mappings.
+    `doc_titles` (document id -> display title, see _fetch_document_titles) avoids a
+    database query per note; without it the title is looked up for this note only.
     """
     # Handle both Note objects and dictionaries
     if hasattr(note, 'model_dump'):
@@ -97,35 +132,20 @@ async def transform_note_for_frontend_batch(note, code_to_filename: dict) -> dic
             # Try to get document title from database if we have a UUID
             if source_id:
                 # Check if source_id looks like a UUID
-                import re
-                uuid_pattern = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', re.IGNORECASE)
-                if uuid_pattern.match(source_id):
-                    # It's a UUID, fetch document from database
-                    from database.database import get_db
-                    from database.models import Document
-                    db = next(get_db())
-                    try:
-                        doc = db.query(Document).filter(Document.id == source_id).first()
-                        if doc:
-                            # Prefer title from metadata, then filename
-                            if doc.metadata_ and doc.metadata_.get('title'):
-                                transformed["source"] = doc.metadata_['title']
-                            elif doc.original_filename:
-                                transformed["source"] = doc.original_filename
-                            elif doc.filename:
-                                transformed["source"] = doc.filename
-                            else:
-                                transformed["source"] = "Unknown Document"
+                if _looks_like_uuid(source_id):
+                    # It's a UUID, look up the document title (prefetched in batch when possible)
+                    if doc_titles is None:
+                        doc_titles = await run_in_threadpool(_fetch_document_titles, [source_id])
+                    if source_id in doc_titles:
+                        transformed["source"] = doc_titles[source_id]
+                    else:
+                        # Document not found, try legacy code extraction
+                        from services.document_service import document_service
+                        document_codes = document_service.extract_document_codes_from_text(source_id)
+                        if document_codes and document_codes[0] in code_to_filename:
+                            transformed["source"] = code_to_filename[document_codes[0]]
                         else:
-                            # Document not found, try legacy code extraction
-                            from services.document_service import document_service
-                            document_codes = document_service.extract_document_codes_from_text(source_id)
-                            if document_codes and document_codes[0] in code_to_filename:
-                                transformed["source"] = code_to_filename[document_codes[0]]
-                            else:
-                                transformed["source"] = source_id or "Unknown Document"
-                    finally:
-                        db.close()
+                            transformed["source"] = source_id or "Unknown Document"
                 else:
                     # Not a UUID, try legacy code extraction
                     from services.document_service import document_service
@@ -144,29 +164,11 @@ async def transform_note_for_frontend_batch(note, code_to_filename: dict) -> dic
         # The source_id should be the doc_id
         if source_id:
             # Check if source_id looks like a UUID
-            import re
-            uuid_pattern = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', re.IGNORECASE)
-            if uuid_pattern.match(source_id):
-                # It's a UUID, fetch document from database
-                from database.database import get_db
-                from database.models import Document
-                db = next(get_db())
-                try:
-                    doc = db.query(Document).filter(Document.id == source_id).first()
-                    if doc:
-                        # Prefer title from metadata, then filename
-                        if doc.metadata_ and doc.metadata_.get('title'):
-                            transformed["source"] = doc.metadata_['title']
-                        elif doc.original_filename:
-                            transformed["source"] = doc.original_filename
-                        elif doc.filename:
-                            transformed["source"] = doc.filename
-                        else:
-                            transformed["source"] = "Unknown Document"
-                    else:
-                        transformed["source"] = source_id or "Unknown Document"
-                finally:
-                    db.close()
+            if _looks_like_uuid(source_id):
+                # It's a UUID, look up the document title (prefetched in batch when possible)
+                if doc_titles is None:
+                    doc_titles = await run_in_threadpool(_fetch_document_titles, [source_id])
+                transformed["source"] = doc_titles.get(source_id) or source_id or "Unknown Document"
             else:
                 transformed["source"] = source_id or "Unknown Document"
         else:
@@ -302,6 +304,27 @@ async def transform_note_for_frontend(note) -> dict:
 # Global instances - these will be initialized when the app starts
 context_manager: Optional[AsyncContextManager] = None
 agent_controller: Optional[AgentController] = None
+
+# Missions whose start/resume was accepted and whose worker has not finished yet.
+# Only touched from the event loop, and the check-and-add happens without an await
+# in between, so two concurrent requests cannot both claim the same mission.
+_active_mission_runs: set = set()
+
+def _claim_mission_run(mission_id: str) -> bool:
+    """Atomically reserve a mission for execution; False if it is already starting or running."""
+    from ai_researcher.agentic_layer.controller.utils.mission_lifecycle import get_lifecycle_manager
+    if mission_id in _active_mission_runs or get_lifecycle_manager().is_mission_running(mission_id):
+        return False
+    _active_mission_runs.add(mission_id)
+    return True
+
+def _release_mission_run(mission_id: str):
+    _active_mission_runs.discard(mission_id)
+
+def _pool_is_saturated(thread_pool) -> bool:
+    """True if a new mission would have to wait for a free worker thread."""
+    is_saturated = getattr(thread_pool, "is_saturated", None)
+    return bool(is_saturated()) if callable(is_saturated) else False
 
 async def initialize_ai_components():
     """Initialize the AI research components."""
@@ -456,12 +479,13 @@ async def create_mission(
 
         # Capture all user settings
         user_settings = current_user.settings or {}
-        research_params = user_settings.get("research_parameters", {})
+        # `or {}`: the key is present with a null value until the user saves research settings
+        research_params = user_settings.get("research_parameters") or {}
         # Add auto_create_document_group from the request to research_params
         research_params["auto_create_document_group"] = auto_create_document_group
         
         # Capture model configuration
-        ai_settings = user_settings.get("ai_endpoints", {})
+        ai_settings = user_settings.get("ai_endpoints") or {}
         model_config = {
             "fast_provider": ai_settings.get("fast_llm_provider"),
             "fast_model": ai_settings.get("fast_llm_model"),
@@ -867,9 +891,18 @@ async def get_mission_notes(
             from services.document_service import document_service
             code_to_filename = await document_service.get_document_filename_mapping(list(document_codes_to_resolve))
         
+        # Pre-fetch document titles for all document notes in one query (off the event loop)
+        doc_ids_to_resolve = set()
+        for note in paginated_notes:
+            note_dict = note.model_dump() if hasattr(note, 'model_dump') else note
+            source_id = note_dict.get("source_id")
+            if note_dict.get("source_type") in ("document", "document_window") and _looks_like_uuid(source_id):
+                doc_ids_to_resolve.add(source_id)
+        doc_titles = await run_in_threadpool(_fetch_document_titles, list(doc_ids_to_resolve)) if doc_ids_to_resolve else {}
+        
         # Transform each note with pre-fetched mappings
         for note in paginated_notes:
-            transformed_note = await transform_note_for_frontend_batch(note, code_to_filename)
+            transformed_note = await transform_note_for_frontend_batch(note, code_to_filename, doc_titles)
             transformed_notes.append(transformed_note)
         
         logger.info(f"Returning {len(transformed_notes)} of {total_notes} transformed notes for mission {mission_id} (offset: {offset}, limit: {limit})")
@@ -932,12 +965,15 @@ async def get_mission_logs(
         
         logger.info(f"Retrieved {len(db_logs)} logs from DB for mission {mission_id} (skip={skip}, limit={limit}, total={total_logs_count})")
         
+        # Replace document codes in all action texts with a single filename lookup
+        actions_with_filenames = await document_service.replace_document_codes_in_texts(
+            [db_log.action for db_log in db_logs]
+        )
+
         # Process database logs
         logs = []
-        for db_log in db_logs:
-            # Replace document codes in the action text
-            action_with_filenames = await document_service.replace_document_codes_in_text(db_log.action)
-            
+        for db_log, action_with_filenames in zip(db_logs, actions_with_filenames):
+
             # Convert database log to frontend format with rich metadata
             log_entry = {
                 "timestamp": db_log.timestamp.isoformat() if hasattr(db_log.timestamp, 'isoformat') else str(db_log.timestamp),
@@ -1194,6 +1230,8 @@ async def resume_mission_execution(
 ):
     """Resume a stopped mission."""
     logger.warning(f"[RESUME ENDPOINT] Resume mission endpoint called for {mission_id} by user {current_user.username}")
+    run_submitted = False
+    claimed = False
     try:
         mission_context = controller.context_manager.get_mission_context(mission_id)
         if not mission_context:
@@ -1202,6 +1240,10 @@ async def resume_mission_execution(
                 status_code=404,
                 detail="Mission not found"
             )
+        
+        # Reject a concurrent start/resume of the same mission
+        if mission_id in _active_mission_runs:
+            raise HTTPException(status_code=409, detail="Mission is already starting or running")
         
         logger.info(f"Attempting to resume mission {mission_id} with status: {mission_context.status}")
 
@@ -1303,24 +1345,10 @@ async def resume_mission_execution(
                         if log_entry_dict.get('tool_calls'):
                             log_entry_dict['tool_calls'] = clean_tool_call_arguments(log_entry_dict['tool_calls'])
                     
-                    # Send the log entry via WebSocket
-                    import asyncio
-                    import json
+                    # Send the log entry via WebSocket. This runs in the mission thread: hand the
+                    # send to the main loop so it is not lost when the mission loop closes.
                     try:
-                        # Create a new event loop if needed
-                        try:
-                            loop = asyncio.get_event_loop()
-                        except RuntimeError:
-                            loop = asyncio.new_event_loop()
-                            asyncio.set_event_loop(loop)
-                        
-                        # Run the async function in the event loop
-                        if loop.is_running():
-                            # If loop is already running, create a task
-                            loop.create_task(send_logs_update(mission_id, [log_entry_dict]))
-                        else:
-                            # If loop is not running, run until complete
-                            loop.run_until_complete(send_logs_update(mission_id, [log_entry_dict]))
+                        schedule_websocket_update(send_logs_update(mission_id, [log_entry_dict]))
                     except Exception as ws_error:
                         logger.error(f"Failed to send log update via WebSocket for mission {mission_id}: {ws_error}")
             except Exception as e:
@@ -1386,8 +1414,14 @@ async def resume_mission_execution(
                 new_loop.close()
 
         import threading
+        if not _claim_mission_run(mission_id):
+            raise HTTPException(status_code=409, detail="Mission is already starting or running")
+        claimed = True
+        queued = _pool_is_saturated(thread_pool)
         logger.info(f"[DEBUG] About to run_in_executor for mission {mission_id}")
         future = loop.run_in_executor(thread_pool, run_mission_in_thread)
+        run_submitted = True
+        future.add_done_callback(lambda _f: _release_mission_run(mission_id))
         logger.info(f"[DEBUG] Thread creation initiated for mission {mission_id}")
         
         # Register the future for cancellation support
@@ -1397,7 +1431,13 @@ async def resume_mission_execution(
         logger.info(f"[DEBUG] Future registered for mission {mission_id}")
         
         logger.info(f"Mission {mission_id} resume initiated successfully")
-        return {"message": "Mission execution resumed", "mission_id": mission_id}
+        if queued:
+            return {
+                "message": "Mission queued: all mission worker threads are busy. It will resume when a running mission finishes.",
+                "mission_id": mission_id,
+                "queued": True
+            }
+        return {"message": "Mission execution resumed", "mission_id": mission_id, "queued": False}
     except HTTPException:
         raise
     except Exception as e:
@@ -1406,6 +1446,9 @@ async def resume_mission_execution(
             status_code=500,
             detail="Failed to resume mission execution"
         )
+    finally:
+        if claimed and not run_submitted:
+            _release_mission_run(mission_id)
 
 
 @router.post("/missions/{mission_id}/stop")
@@ -1537,8 +1580,8 @@ async def resume_from_round(
                         "file_interactions": getattr(entry, 'file_interactions', None)
                     }
                     
-                    # Send update via WebSocket - use create_task since we're already in an event loop
-                    asyncio.create_task(send_logs_update(mission_id, [log_entry_dict]))
+                    # Send update via WebSocket on the main loop (this runs in the mission thread)
+                    schedule_websocket_update(send_logs_update(mission_id, [log_entry_dict]))
             except Exception as e:
                 logger.error(f"Error in websocket update callback: {e}")
         
@@ -1686,8 +1729,8 @@ async def revise_and_resume(
                         "file_interactions": getattr(entry, 'file_interactions', None)
                     }
                     
-                    # Send update via WebSocket - use create_task since we're already in an event loop
-                    asyncio.create_task(send_logs_update(mission_id, [log_entry_dict]))
+                    # Send update via WebSocket on the main loop (this runs in the mission thread)
+                    schedule_websocket_update(send_logs_update(mission_id, [log_entry_dict]))
             except Exception as e:
                 logger.error(f"Error in websocket update callback: {e}")
         
@@ -2095,7 +2138,7 @@ async def unified_resume(
                         "tool_calls": getattr(entry, 'tool_calls', None),
                         "file_interactions": getattr(entry, 'file_interactions', None)
                     }
-                    asyncio.create_task(send_logs_update(mission_id, [log_entry_dict]))
+                    schedule_websocket_update(send_logs_update(mission_id, [log_entry_dict]))
             except Exception as e:
                 logger.error(f"Error in websocket update callback: {e}")
         
@@ -2207,10 +2250,15 @@ async def start_mission_execution(
     This endpoint is the single point of entry for initiating research.
     IMPORTANT: This now returns immediately and runs all heavy operations in background.
     """
+    run_submitted = False
     try:
         mission_context = context_mgr.get_mission_context(mission_id)
         if not mission_context:
             raise HTTPException(status_code=404, detail="Mission not found")
+        
+        # Reject a second start (e.g. a double click) while this mission is starting or running
+        if not _claim_mission_run(mission_id):
+            raise HTTPException(status_code=409, detail="Mission is already starting or running")
         
         # IMPORTANT: Read settings with correct priority:
         # 1. Mission-specific settings (from Settings dialog) - HIGHEST PRIORITY
@@ -2668,23 +2716,10 @@ async def start_mission_execution(
                                 if log_entry_dict.get('tool_calls'):
                                     log_entry_dict['tool_calls'] = clean_tool_call_arguments(log_entry_dict['tool_calls'])
                             
-                            # Send the log entry via WebSocket
-                            import asyncio
+                            # Send the log entry via WebSocket. This runs in the mission thread: hand the
+                            # send to the main loop so it is not lost when the mission loop closes.
                             try:
-                                # Create a new event loop if needed
-                                try:
-                                    loop = asyncio.get_event_loop()
-                                except RuntimeError:
-                                    loop = asyncio.new_event_loop()
-                                    asyncio.set_event_loop(loop)
-                                
-                                # Run the async function in the event loop
-                                if loop.is_running():
-                                    # If loop is already running, create a task
-                                    loop.create_task(send_logs_update(mission_id, [log_entry_dict]))
-                                else:
-                                    # If loop is not running, run until complete
-                                    loop.run_until_complete(send_logs_update(mission_id, [log_entry_dict]))
+                                schedule_websocket_update(send_logs_update(mission_id, [log_entry_dict]))
                             except Exception as ws_error:
                                 logger.error(f"Failed to send log update via WebSocket for mission {mission_id}: {ws_error}")
                     except Exception as e:
@@ -2731,8 +2766,11 @@ async def start_mission_execution(
                 
             except Exception as e:
                 logger.error(f"Error in mission preparation/execution for {mission_id}: {e}", exc_info=True)
-                # Update mission status to failed
+                # Update mission status to failed (metadata alone left the real status 'planning'/'running')
                 await context_mgr.update_mission_metadata(mission_id, {"status": "failed", "error_info": str(e)})
+                current = context_mgr.get_mission_context(mission_id)
+                if current is None or current.status not in ("paused", "stopped", "failed"):
+                    await context_mgr.update_mission_status(mission_id, "failed", str(e))
                 # Log error to frontend
                 await context_mgr.log_execution_step(
                     mission_id=mission_id,
@@ -2774,13 +2812,24 @@ async def start_mission_execution(
         
         # Execute in background thread pool
         import threading
+        queued = _pool_is_saturated(thread_pool)
         future = loop.run_in_executor(thread_pool, run_background_task)
+        run_submitted = True
+        # The claim is held until the worker finishes (or the queued job is cancelled)
+        future.add_done_callback(lambda _f: _release_mission_run(mission_id))
         
         # Update status to indicate we're starting
         await context_mgr.update_mission_metadata(mission_id, {"status": "planning"})
         
+        if queued:
+            logger.warning(f"All mission worker threads are busy; mission {mission_id} is queued")
+            return {
+                "message": "Mission queued: all mission worker threads are busy. It will start when a running mission finishes.",
+                "mission_id": mission_id,
+                "queued": True
+            }
         logger.info(f"Mission {mission_id} preparation and execution started in background")
-        return {"message": "Mission execution started", "mission_id": mission_id}
+        return {"message": "Mission execution started", "mission_id": mission_id, "queued": False}
         
     except HTTPException:
         raise
@@ -2790,6 +2839,9 @@ async def start_mission_execution(
             status_code=500,
             detail="Failed to start mission execution"
         )
+    finally:
+        if not run_submitted:
+            _release_mission_run(mission_id)
 
 @router.get("/missions/{mission_id}/context", response_model=MissionContextResponse)
 async def get_mission_context_data(

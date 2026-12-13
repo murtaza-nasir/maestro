@@ -107,8 +107,10 @@ async def startup_event():
     """Initialize database, AI components and create first user on startup."""
     # Only log at ERROR level or higher based on LOG_LEVEL setting
     
-    # Store the main event loop reference for WebSocket updates from background threads
-    from ai_researcher.agentic_layer.context_manager import set_main_event_loop
+    # Store the main event loop reference for WebSocket updates from background threads.
+    # This must be the async context manager module (the one the API uses); it also
+    # registers the loop with the WebSocket manager and the pooled async DB engine.
+    from ai_researcher.agentic_layer.async_context_manager import set_main_event_loop
     set_main_event_loop()
     
     # Initialize database connection and tables
@@ -133,8 +135,11 @@ async def startup_event():
     
     # Create a configurable thread pool
     # Increased default from 10 to 20 to handle concurrent web fetches better
+    # Each running mission occupies one worker for its lifetime; MissionThreadPool tracks
+    # usage so a mission that has to wait for a free worker is reported as queued.
+    from services.mission_thread_pool import MissionThreadPool
     max_workers = int(os.getenv("MAX_WORKER_THREADS", "20"))
-    app.state.thread_pool = ThreadPoolExecutor(max_workers=max_workers)
+    app.state.thread_pool = MissionThreadPool(max_workers=max_workers)
     logger.info(f"Initialized thread pool with {max_workers} workers")
     
     # Create first user for development if no users exist
@@ -198,6 +203,18 @@ async def startup_event():
     finally:
         db.close()
     
+    # Requeue documents left in 'processing' by a crashed document processor
+    db = SessionLocal()
+    try:
+        stale_minutes = int(os.getenv("DOC_PROCESSING_STALE_MINUTES", "60"))
+        result = crud.reset_stale_processing_documents(db, stale_after_minutes=stale_minutes)
+        if result["requeued"] or result["failed"]:
+            logger.warning(f"Stale 'processing' documents: requeued {result['requeued']}, failed {result['failed']}")
+    except Exception as e:
+        logger.error(f"Failed to reset stale processing documents: {e}", exc_info=True)
+    finally:
+        db.close()
+    
     # Initialize AI research components
     try:
         from api.missions import initialize_ai_components
@@ -230,8 +247,33 @@ async def startup_event():
 async def shutdown_event():
     """Clean up resources on shutdown."""
     # Only log at ERROR level or higher based on LOG_LEVEL setting
+    # Signal running missions to stop and persist their state. Waiting for them to finish
+    # (shutdown(wait=True)) blocked shutdown until every mission completed; missions that
+    # are still running are marked 'stopped' and can be resumed after the restart.
+    try:
+        from ai_researcher.agentic_layer.controller.utils.mission_lifecycle import get_lifecycle_manager
+        from api import missions as missions_api
+        lifecycle_manager = get_lifecycle_manager()
+        running_missions = lifecycle_manager.get_running_missions()
+        context_mgr = missions_api.context_manager
+        if context_mgr is not None:
+            for mission_id in running_missions:
+                try:
+                    await asyncio.wait_for(context_mgr.update_mission_status(mission_id, "stopped"), timeout=5)
+                except Exception as e:
+                    logger.warning(f"Could not mark mission {mission_id} stopped during shutdown: {e}")
+            await asyncio.wait_for(context_mgr.flush_all_contexts(), timeout=10)
+        lifecycle_manager.stop_all_missions()
+    except Exception as e:
+        logger.error(f"Error stopping missions during shutdown: {e}", exc_info=True)
+    
     if hasattr(app.state, "thread_pool"):
-        app.state.thread_pool.shutdown(wait=True)
+        timeout = float(os.getenv("MISSION_SHUTDOWN_TIMEOUT_SECONDS", "10"))
+        pool = app.state.thread_pool
+        if hasattr(pool, "shutdown_bounded"):
+            await asyncio.get_running_loop().run_in_executor(None, pool.shutdown_bounded, timeout)
+        else:
+            pool.shutdown(wait=False, cancel_futures=True)
     
     # No need to stop monitoring since we only run once at startup
     pass
@@ -245,5 +287,21 @@ def read_root():
     }
 
 @app.get("/health")
-def health_check():
+async def health_check(deep: bool = False):
+    """
+    Liveness: 200 whenever the process is serving requests (used by container healthchecks).
+    With ?deep=true the database is checked as well (same as /ready).
+    """
+    if deep:
+        return await readiness_check()
     return {"status": "healthy"}
+
+@app.get("/ready")
+async def readiness_check():
+    """Readiness: 200 if the database answers, 503 otherwise."""
+    from fastapi.concurrency import run_in_threadpool
+    from fastapi.responses import JSONResponse
+    db_ok = await run_in_threadpool(test_connection)
+    if not db_ok:
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "database": "unreachable"})
+    return {"status": "healthy", "database": "ok"}

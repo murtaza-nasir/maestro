@@ -73,6 +73,10 @@ class MaybeSemaphore:
         return False
 
 
+# How often gather_with_status_check re-checks whether the mission was paused or stopped
+GATHER_STATUS_POLL_SECONDS = 1.0
+
+
 async def gather_with_status_check(controller, mission_id: str, *coroutines, return_exceptions: bool = False):
     """
     Custom gather function that checks mission status before running tasks.
@@ -103,44 +107,48 @@ async def gather_with_status_check(controller, mission_id: str, *coroutines, ret
         # Add a callback to remove the task when it's done
         task.add_done_callback(lambda t: controller.remove_mission_subtask(mission_id, t))
     
+    def _is_paused_or_stopped() -> bool:
+        context = controller.context_manager.get_mission_context(mission_id)
+        return bool(context and context.status in ["stopped", "paused"])
+    
     try:
-        # Run the tasks with periodic status checks
-        results = []
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        
-        # Check if we should cancel pending tasks
-        mission_context = controller.context_manager.get_mission_context(mission_id)
-        if mission_context and mission_context.status in ["stopped", "paused"]:
-            logger.info(f"Mission {mission_id} was {mission_context.status} during gather, cancelling pending tasks")
-            for task in pending:
-                task.cancel()
-            # Wait for cancellation to complete
-            if pending:
+        # Wait for the tasks, re-checking the mission status every GATHER_STATUS_POLL_SECONDS
+        # so a pause/stop cancels the remaining work instead of waiting for all of it
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, timeout=GATHER_STATUS_POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not return_exceptions:
+                for task in done:
+                    if not task.cancelled() and task.exception() is not None:
+                        raise task.exception()
+            if pending and _is_paused_or_stopped():
+                logger.info(f"Mission {mission_id} was paused/stopped during gather, cancelling {len(pending)} pending tasks")
+                for task in pending:
+                    task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+                break
         
-        # Collect results
-        for task in done:
-            try:
-                result = await task
-                results.append(result)
-            except Exception as e:
+        # Collect results in the order the coroutines were given (cancelled tasks are skipped)
+        results = []
+        for task in tasks:
+            if task.cancelled():
+                continue
+            exc = task.exception()
+            if exc is not None:
                 if return_exceptions:
-                    results.append(e)
+                    results.append(exc)
                 else:
-                    raise
-        
-        # If there are still pending tasks, wait for them
-        if pending and mission_context.status not in ["stopped", "paused"]:
-            pending_results = await asyncio.gather(*pending, return_exceptions=return_exceptions)
-            results.extend(pending_results)
-        
+                    raise exc
+            else:
+                results.append(task.result())
         return results
-    except Exception as e:
-        # Cancel any remaining tasks on error
+    finally:
+        # Cancel any remaining tasks on error or when the caller itself is cancelled
         for task in tasks:
             if not task.done():
                 task.cancel()
-        raise
 
 class AgentController:
     """
@@ -1471,7 +1479,8 @@ Make sure to address the user's specific concerns and suggestions."""
                 return
 
             # Final status check
-            final_status = self.context_manager.get_mission_context(mission_id).status
+            final_context = self.context_manager.get_mission_context(mission_id)
+            final_status = final_context.status if final_context else "unknown"
             logger.info(f"Mission {mission_id} execution finished with final status: {final_status}")
 
         except asyncio.CancelledError:
@@ -1495,7 +1504,8 @@ Make sure to address the user's specific concerns and suggestions."""
         except Exception as e:
             err_msg = f"Critical error during mission execution: {e}"
             logger.error(err_msg, exc_info=True)
-            if self.context_manager.get_mission_context(mission_id).status != "failed":
+            failed_context = self.context_manager.get_mission_context(mission_id)
+            if failed_context is None or failed_context.status != "failed":
                 await self.context_manager.update_mission_status(mission_id, "failed", err_msg)
             if update_callback and log_queue:
                 try:

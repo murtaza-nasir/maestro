@@ -5,6 +5,7 @@ Provides centralized management of async tasks with proper cancellation support.
 
 import asyncio
 import logging
+import threading
 from typing import Dict, Set, Optional, List, Any
 from contextlib import asynccontextmanager
 import weakref
@@ -20,11 +21,14 @@ class AsyncTaskManager:
     def __init__(self):
         # Use weak references to avoid memory leaks
         self._mission_tasks: Dict[str, Set[weakref.ref]] = {}
-        self._lock = asyncio.Lock()
+        # Missions run on their own event loops in worker threads while /stop runs on the
+        # main loop, so this must be a thread lock (an asyncio.Lock is bound to one loop).
+        # The critical sections never await.
+        self._lock = threading.Lock()
         
     async def register_task(self, mission_id: str, task: asyncio.Task) -> None:
         """Register a task for a mission."""
-        async with self._lock:
+        with self._lock:
             if mission_id not in self._mission_tasks:
                 self._mission_tasks[mission_id] = set()
             
@@ -33,6 +37,19 @@ class AsyncTaskManager:
             self._mission_tasks[mission_id].add(task_ref)
             logger.debug(f"Registered task for mission {mission_id}: {task.get_name()}")
     
+    @staticmethod
+    def _cancel_threadsafe(task: asyncio.Task) -> None:
+        """Cancel a task from any thread: Task.cancel() is only safe on the task's own loop."""
+        task_loop = task.get_loop()
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is task_loop:
+            task.cancel()
+        elif not task_loop.is_closed():
+            task_loop.call_soon_threadsafe(task.cancel)
+
     def _cleanup_task_ref(self, mission_id: str, task_ref: weakref.ref):
         """Clean up dead task references."""
         if mission_id in self._mission_tasks:
@@ -45,7 +62,7 @@ class AsyncTaskManager:
         Cancel all tasks for a mission.
         Returns the number of tasks cancelled.
         """
-        async with self._lock:
+        with self._lock:
             if mission_id not in self._mission_tasks:
                 logger.info(f"No tasks to cancel for mission {mission_id}")
                 return 0
@@ -56,7 +73,7 @@ class AsyncTaskManager:
             for task_ref in task_refs:
                 task = task_ref()
                 if task and not task.done():
-                    task.cancel()
+                    self._cancel_threadsafe(task)
                     cancelled_count += 1
                     logger.debug(f"Cancelled task {task.get_name()} for mission {mission_id}")
             

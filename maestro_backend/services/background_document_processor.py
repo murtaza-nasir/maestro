@@ -6,6 +6,7 @@ This service implements a queue-based system to process documents one at a time
 to avoid GPU VRAM conflicts while keeping the processing non-blocking.
 """
 import asyncio
+import os
 import uuid
 import json
 import traceback
@@ -67,7 +68,21 @@ class BackgroundDocumentProcessor:
     def start(self):
         """Start the background worker thread."""
         print("Document processing worker started")
+        self._requeue_stale_documents()
         self._worker_loop()
+
+    def _requeue_stale_documents(self):
+        """Requeue documents left in 'processing' by a crashed worker (see crud.reset_stale_processing_documents)."""
+        db = next(get_db())
+        try:
+            stale_minutes = int(os.getenv("DOC_PROCESSING_STALE_MINUTES", "60"))
+            result = crud.reset_stale_processing_documents(db, stale_after_minutes=stale_minutes)
+            if result["requeued"] or result["failed"]:
+                print(f"Requeued {result['requeued']} stale processing documents, marked {result['failed']} as failed")
+        except Exception as e:
+            print(f"Failed to requeue stale processing documents: {e}")
+        finally:
+            db.close()
 
     def _worker_loop(self):
         """Main worker loop that polls the database for queued documents."""

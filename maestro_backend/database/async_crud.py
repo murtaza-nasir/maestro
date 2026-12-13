@@ -51,6 +51,10 @@ async def get_mission(
     user_id: Optional[int] = None
 ) -> Optional[models.Mission]:
     """Get a mission by ID asynchronously."""
+    try:
+        uuid.UUID(str(mission_id))
+    except (ValueError, TypeError, AttributeError):
+        return None  # not a UUID: cannot match, and asyncpg would raise a DataError (500)
     query = select(models.Mission).where(models.Mission.id == mission_id)
     
     # If user_id is provided, join with chat to verify ownership
@@ -63,6 +67,11 @@ async def get_mission(
 async def get_all_missions(db: AsyncSession) -> List[models.Mission]:
     """Get all missions from the database asynchronously."""
     result = await db.execute(select(models.Mission))
+    return result.scalars().all()
+
+async def get_missions_excluding_statuses(db: AsyncSession, statuses: List[str]) -> List[models.Mission]:
+    """Get all missions whose status is not in `statuses` (e.g. everything not finished)."""
+    result = await db.execute(select(models.Mission).where(models.Mission.status.notin_(statuses)))
     return result.scalars().all()
 
 async def update_mission_status(
@@ -418,7 +427,8 @@ async def update_user_settings(
     if not user:
         return None
     
-    user.settings = settings
+    # Never store a section as null (see crud.update_user_settings)
+    user.settings = {k: v for k, v in (settings or {}).items() if v is not None}
     user.updated_at = get_current_time()
     await db.commit()
     await db.refresh(user)

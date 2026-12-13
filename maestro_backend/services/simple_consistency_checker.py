@@ -5,6 +5,7 @@ A lightweight consistency checker that avoids complex dependencies and circular 
 Designed to be called manually or periodically without crashing the system.
 """
 
+import asyncio
 import os
 import json
 import logging
@@ -416,7 +417,12 @@ async def run_consistency_check(db: Session) -> Dict[str, Any]:
     """
     Run a full consistency check across the system.
     This is the main entry point for consistency checking.
+    The checks use a synchronous session, so they run in a worker thread.
     """
+    return await asyncio.to_thread(_run_consistency_check_sync, db)
+
+
+def _run_consistency_check_sync(db: Session) -> Dict[str, Any]:
     logger.info("Starting simple consistency check")
     
     try:
@@ -444,11 +450,11 @@ async def check_single_document(
     """
     Check consistency for a single document.
     """
-    return simple_checker.get_document_consistency_report(db, doc_id, user_id)
+    return await asyncio.to_thread(simple_checker.get_document_consistency_report, db, doc_id, user_id)
 
 
 async def check_user_consistency(db: Session, user_id: int) -> Dict[str, Any]:
     """
     Check consistency for all documents of a specific user.
     """
-    return simple_checker.check_user_documents(db, user_id)
+    return await asyncio.to_thread(simple_checker.check_user_documents, db, user_id)

@@ -73,7 +73,9 @@ def update_user_settings(db: Session, user_id: int, settings: Dict[str, Any]) ->
     """Update a user's settings."""
     db_user = db.query(User).filter(User.id == user_id).first()
     if db_user:
-        db_user.settings = settings
+        # Never store a section as null: callers do user.settings.get("section", {}).get(...),
+        # which only defaults when the key is absent (the UI round-trips unset sections as null)
+        db_user.settings = {k: v for k, v in (settings or {}).items() if v is not None}
         db_user.updated_at = get_current_time()
         db.commit()
         db.refresh(db_user)
@@ -408,11 +410,27 @@ def create_mission(db: Session, mission_id: str, chat_id: str, user_request: str
     db.refresh(db_mission)
     return db_mission
 
+def _is_uuid(value) -> bool:
+    """Mission ids are UUIDs; anything else cannot match (and would make the driver raise)."""
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
 def get_mission(db: Session, mission_id: str, user_id: int) -> Optional[Mission]:
     """Get a mission by ID, ensuring it belongs to the user through the chat."""
+    if not _is_uuid(mission_id):
+        return None
     return db.query(Mission).join(Chat).filter(
         and_(Mission.id == mission_id, Chat.user_id == user_id)
     ).first()
+
+def get_mission_by_id(db: Session, mission_id: str) -> Optional[Mission]:
+    """Get a mission by ID without an ownership check (internal use only)."""
+    if not _is_uuid(mission_id):
+        return None
+    return db.query(Mission).filter(Mission.id == mission_id).first()
 
 def get_chat_missions(db: Session, chat_id: str, user_id: int) -> List[Mission]:
     """Get all missions for a chat, ensuring the chat belongs to the user."""
@@ -715,7 +733,44 @@ def get_next_queued_document(db: Session) -> Optional[Document]:
         or_(Document.processing_status == 'pending', Document.processing_status == 'queued')
     ).order_by(Document.created_at).first()
 
-def update_document_status(db: Session, doc_id: str, user_id: int, status: str, 
+def reset_stale_processing_documents(db: Session, stale_after_minutes: int = 60,
+                                     max_attempts: int = 3) -> Dict[str, int]:
+    """
+    Requeue documents stuck in 'processing' after a document-processor crash.
+
+    The processor bumps updated_at on every progress step, so a document whose
+    updated_at is older than `stale_after_minutes` is not being worked on. It is
+    put back to 'pending', or marked 'failed' once it has been requeued
+    `max_attempts` times (a document that keeps crashing the processor).
+    """
+    from datetime import timedelta
+    cutoff = get_current_time() - timedelta(minutes=stale_after_minutes)
+    stale_docs = db.query(Document).filter(
+        Document.processing_status == 'processing',
+        or_(Document.updated_at.is_(None), Document.updated_at < cutoff)
+    ).all()
+    requeued = failed = 0
+    for document in stale_docs:
+        metadata = dict(document.metadata_ or {})
+        attempts = int(metadata.get('stale_requeue_count', 0)) + 1
+        metadata['stale_requeue_count'] = attempts
+        if attempts > max_attempts:
+            document.processing_status = 'failed'
+            metadata['processing_error'] = (
+                f"Processing was interrupted {attempts} times; giving up. Re-upload to try again."
+            )
+            failed += 1
+        else:
+            document.processing_status = 'pending'
+            document.upload_progress = 0
+            requeued += 1
+        document.metadata_ = metadata
+        document.updated_at = get_current_time()
+    if stale_docs:
+        db.commit()
+    return {"requeued": requeued, "failed": failed}
+
+def update_document_status(db: Session, doc_id: str, user_id: int, status: str,
                           progress: Optional[int] = None, error: Optional[str] = None,
                           chunk_count: Optional[int] = None) -> Optional[Document]:
     """Update the processing status and progress of a document."""

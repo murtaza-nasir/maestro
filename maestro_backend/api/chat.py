@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer
 from typing import List, Dict, Any, Optional, Tuple
 from pydantic import BaseModel
@@ -65,11 +66,10 @@ async def chat_with_ai(
     try:
         # Convert ChatMessage objects to tuples for the AgentController
         chat_history: List[Tuple[str, str]] = []
-        for msg in request.conversation_history:
+        for current_index, msg in enumerate(request.conversation_history):
             if msg.role == "user":
                 # Find the next assistant message to pair with this user message
                 next_assistant_msg = None
-                current_index = request.conversation_history.index(msg)
                 for i in range(current_index + 1, len(request.conversation_history)):
                     if request.conversation_history[i].role == "assistant":
                         next_assistant_msg = request.conversation_history[i].content
@@ -92,7 +92,8 @@ async def chat_with_ai(
                 if request.auto_create_document_group is not None:
                     settings['auto_create_document_group'] = request.auto_create_document_group
 
-                crud.update_chat_settings(
+                await run_in_threadpool(
+                    crud.update_chat_settings,
                     db=db,
                     chat_id=request.chat_id,
                     user_id=current_user.id,
@@ -129,7 +130,8 @@ async def chat_with_ai(
                     
                     mission_id_to_log = request.mission_id or agent_result.get("mission_id")
                     if mission_id_to_log:
-                        asyncio.create_task(send_logs_update(mission_id_to_log, [log_entry_dict]))
+                        from ai_researcher.agentic_layer.async_context_manager import schedule_websocket_update
+                        schedule_websocket_update(send_logs_update(mission_id_to_log, [log_entry_dict]))
 
             except Exception as e:
                 logger.error(f"Error in chat's websocket_update_callback: {e}")
@@ -206,7 +208,7 @@ async def chat_with_ai(
                 logger.info(f"Chat title updated successfully for chat {request.chat_id}")
                 # Get the updated title to return to frontend
                 from database import crud
-                updated_chat = crud.get_chat(db, request.chat_id, current_user.id)
+                updated_chat = await run_in_threadpool(crud.get_chat, db, request.chat_id, current_user.id)
                 if updated_chat:
                     updated_title = updated_chat.title
             else:
@@ -453,11 +455,15 @@ async def approve_research_questions(
             import contextvars
             ctx = contextvars.copy_context()
             
-            # Wrapper to run the background task with preserved context
-            def run_with_context():
-                return ctx.run(lambda: asyncio.create_task(run_research_background(), name=f"research_mission_{request.mission_id}"))
-            
-            run_with_context()
+            # Run the background task with preserved context. spawn_background_task keeps a
+            # strong reference (a bare create_task result can be garbage-collected mid-run)
+            # and logs exceptions; registering it with the task manager lets /stop cancel it.
+            from ai_researcher.agentic_layer.async_context_manager import spawn_background_task
+            from ai_researcher.agentic_layer.controller.utils.async_task_manager import get_task_manager
+            research_task = ctx.run(
+                spawn_background_task, run_research_background(), f"Research mission {request.mission_id}"
+            )
+            await get_task_manager().register_task(request.mission_id, research_task)
             
             logger.info(f"Research approved and background execution started for mission {request.mission_id}")
             

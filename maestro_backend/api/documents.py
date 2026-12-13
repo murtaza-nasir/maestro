@@ -12,6 +12,8 @@ from database.database import get_db
 from services.document_service_v2 import UnifiedDocumentService
 import json
 from api.websockets import send_document_update
+from anyio import from_thread
+from services.upload_storage import stream_upload_to_temp, discard_temp_upload
 import logging
 
 router = APIRouter()
@@ -21,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # Get all documents endpoint - must come before {doc_id} route
 @router.get("/documents/all", response_model=schemas.PaginatedDocumentResponse)
-async def get_all_documents(
+def get_all_documents(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie),
     page: int = Query(1, ge=1, description="Page number"),
@@ -106,7 +108,7 @@ async def get_all_documents(
 
 # New endpoint to search documents
 @router.get("/search/")
-async def search_documents(
+def search_documents(
     query: str = Query(..., description="Search query"),
     n_results: int = Query(10, description="Number of results to return"),
     db: Session = Depends(get_db),
@@ -121,7 +123,7 @@ async def search_documents(
 
 # New endpoint to add existing document to group
 @router.post("/document-groups/{group_id}/add-document/{doc_id}")
-async def add_existing_document_to_group(
+def add_existing_document_to_group(
     group_id: str,
     doc_id: str,
     db: Session = Depends(get_db),
@@ -138,7 +140,7 @@ async def add_existing_document_to_group(
 
 # Upload document without group (to user's general documents)
 @router.post("/documents/upload")
-async def upload_document(
+def upload_document(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -156,32 +158,37 @@ async def upload_document(
             detail="Only PDF, Word (docx, doc), and Markdown (md, markdown) files are supported"
         )
     
+    temp_path = None
     try:
         import uuid
         import os
         import hashlib
         from datetime import datetime
         
-        # Read file content
-        file_content = await file.read()
+        # Stream the upload to a temporary file while hashing it (bounded memory; this
+        # endpoint is a plain def, so the copy, hashing and DB work run in the threadpool)
+        upload_dir = "/app/data/raw_files"
+        file_hash, file_size, temp_path = stream_upload_to_temp(file.file, upload_dir)
         
         # Generate document ID
         doc_id = str(uuid.uuid4())
         
-        # Calculate file hash for deduplication
-        file_hash = hashlib.sha256(file_content).hexdigest()
+        # File hash (computed while streaming) is used for deduplication
         logger.info(f"Calculated file hash for {file.filename}: {file_hash}")
         
         # Check if document already exists (by hash)
         existing = db.query(models.Document).filter(
             models.Document.user_id == current_user.id,
-            models.Document.metadata_.op('->>')('file_hash') == file_hash
+            models.Document.metadata_.op('->>')('file_hash') == file_hash,
+            # A failed earlier upload of the same file must not block a retry
+            models.Document.processing_status != 'failed'
         ).first()
         
         if existing:
             logger.info(f"Found existing document with same hash: {existing.id} - {existing.filename}")
         
         if existing:
+            discard_temp_upload(temp_path)
             # Document already exists, return with 409 Conflict status
             return JSONResponse(
                 status_code=409,
@@ -196,13 +203,10 @@ async def upload_document(
                 }
             )
         
-        # Save the file to disk
-        upload_dir = "/app/data/raw_files"
-        os.makedirs(upload_dir, exist_ok=True)
-        
+        # Move the streamed file into place (same directory, so the rename is atomic)
         file_path = os.path.join(upload_dir, f"{doc_id}_{file.filename}")
-        with open(file_path, "wb") as f:
-            f.write(file_content)
+        os.replace(temp_path, file_path)
+        temp_path = None
         
         # Create document record in database
         metadata = {
@@ -220,7 +224,7 @@ async def upload_document(
             original_filename=file.filename,
             metadata_=metadata,
             processing_status="pending",
-            file_size=len(file_content),
+            file_size=file_size,
             file_path=file_path,
             raw_file_path=file_path,
             created_at=datetime.utcnow(),
@@ -232,7 +236,7 @@ async def upload_document(
         db.refresh(new_document)
         
         # Trigger document processing (send to background processor)
-        await send_document_update(str(current_user.id), {
+        from_thread.run(send_document_update, str(current_user.id), {
             "type": "document_uploaded",
             "doc_id": doc_id,
             "status": "pending",
@@ -253,12 +257,13 @@ async def upload_document(
         }
         
     except Exception as e:
+        discard_temp_upload(temp_path)
         logger.error(f"Error uploading document: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to upload document: {str(e)}")
 
 # New endpoint to upload and process documents to a specific group
 @router.post("/document-groups/{group_id}/upload/")
-async def upload_document_to_group(
+def upload_document_to_group(
     group_id: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -277,32 +282,37 @@ async def upload_document_to_group(
             detail="Only PDF, Word (docx, doc), and Markdown (md, markdown) files are supported"
         )
     
+    temp_path = None
     try:
         import uuid
         import os
         import hashlib
         from datetime import datetime
         
-        # Read file content
-        file_content = await file.read()
+        # Stream the upload to a temporary file while hashing it (bounded memory; this
+        # endpoint is a plain def, so the copy, hashing and DB work run in the threadpool)
+        upload_dir = "/app/data/raw_files"
+        file_hash, file_size, temp_path = stream_upload_to_temp(file.file, upload_dir)
         
         # Generate document ID
         doc_id = str(uuid.uuid4())
         
-        # Calculate file hash for deduplication
-        file_hash = hashlib.sha256(file_content).hexdigest()
+        # File hash (computed while streaming) is used for deduplication
         logger.info(f"Calculated file hash for {file.filename}: {file_hash}")
         
         # Check if document already exists (by hash)
         existing = db.query(models.Document).filter(
             models.Document.user_id == current_user.id,
-            models.Document.metadata_.op('->>')('file_hash') == file_hash
+            models.Document.metadata_.op('->>')('file_hash') == file_hash,
+            # A failed earlier upload of the same file must not block a retry
+            models.Document.processing_status != 'failed'
         ).first()
         
         if existing:
             logger.info(f"Found existing document with same hash: {existing.id} - {existing.filename}")
         
         if existing:
+            discard_temp_upload(temp_path)
             # Document already exists, just add to group if not already there
             # Check if already in group
             from sqlalchemy import and_, select
@@ -318,12 +328,12 @@ async def upload_document_to_group(
             if existing_in_group:
                 # Already in this group
                 # Send WebSocket update for duplicate document
-                await send_document_update(str(current_user.id), {
+                from_thread.run(send_document_update, str(current_user.id), {
                     "type": "document_progress",
                     "doc_id": str(existing.id),
                     "document_id": str(existing.id),
-                    "progress": 100,
-                    "status": "completed",
+                    "progress": 100 if existing.processing_status == "completed" else 0,
+                    "status": existing.processing_status or "pending",
                     "message": f"Document already exists in this group",
                     "filename": existing.filename,
                     "is_duplicate": True,
@@ -347,12 +357,12 @@ async def upload_document_to_group(
                 crud.add_document_to_group(db, group_id=group_id, doc_id=str(existing.id), user_id=current_user.id)
                 
                 # Send WebSocket update for existing document
-                await send_document_update(str(current_user.id), {
+                from_thread.run(send_document_update, str(current_user.id), {
                     "type": "document_progress",
                     "doc_id": str(existing.id),
                     "document_id": str(existing.id),
-                    "progress": 100,
-                    "status": "completed",
+                    "progress": 100 if existing.processing_status == "completed" else 0,
+                    "status": existing.processing_status or "pending",
                     "message": f"Document already exists, added to group",
                     "filename": existing.filename,
                     "is_duplicate": True,
@@ -373,13 +383,10 @@ async def upload_document_to_group(
                     }
                 )
         
-        # Save the file to disk
-        upload_dir = "/app/data/raw_files"
-        os.makedirs(upload_dir, exist_ok=True)
-        
+        # Move the streamed file into place (same directory, so the rename is atomic)
         file_path = os.path.join(upload_dir, f"{doc_id}_{file.filename}")
-        with open(file_path, "wb") as f:
-            f.write(file_content)
+        os.replace(temp_path, file_path)
+        temp_path = None
         
         # Create document record in database
         metadata = {
@@ -397,7 +404,7 @@ async def upload_document_to_group(
             original_filename=file.filename,
             metadata_=metadata,
             processing_status="pending",
-            file_size=len(file_content),
+            file_size=file_size,
             file_path=file_path,
             raw_file_path=file_path,
             created_at=datetime.utcnow(),
@@ -412,7 +419,7 @@ async def upload_document_to_group(
         crud.add_document_to_group(db, group_id=group_id, doc_id=doc_id, user_id=current_user.id)
         
         # Trigger document processing (send to background processor)
-        await send_document_update(str(current_user.id), {
+        from_thread.run(send_document_update, str(current_user.id), {
             "type": "document_uploaded",
             "doc_id": doc_id,
             "status": "pending",
@@ -433,12 +440,13 @@ async def upload_document_to_group(
         }
         
     except Exception as e:
+        discard_temp_upload(temp_path)
         logger.error(f"Error uploading document: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to upload document: {str(e)}")
 
 # New endpoint to get documents in a group (integrates with existing vector store)
 @router.get("/document-groups/{group_id}/documents/", response_model=schemas.PaginatedDocumentResponse)
-async def get_documents_in_group(
+def get_documents_in_group(
     group_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie),
@@ -525,7 +533,7 @@ async def get_documents_in_group(
 
 # New endpoint to get filter options
 @router.get("/documents/filter-options", response_model=dict)
-async def get_filter_options(
+def get_filter_options(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie),
     group_id: Optional[str] = Query(None, description="Optional group ID to filter options")
@@ -571,7 +579,7 @@ async def get_filter_options(
                             authors.update([a for a in parsed if a is not None])
                         else:
                             authors.add(doc_authors)
-                    except:
+                    except Exception:
                         if doc_authors:
                             authors.add(doc_authors)
                 
@@ -620,7 +628,7 @@ def create_document_group(
     )
 
 @router.get("/document-groups/", response_model=List[schemas.DocumentGroupSummary])
-async def read_user_document_groups(
+def read_user_document_groups(
     skip: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
@@ -634,19 +642,25 @@ async def read_user_document_groups(
     query = db.query(models.DocumentGroup).filter_by(user_id=current_user.id).order_by(models.DocumentGroup.updated_at.desc())
     groups = query.offset(skip).limit(limit).all()
     
+    # Count documents for all groups in one GROUP BY query instead of one query per group
+    from sqlalchemy import func
+    assoc = models.document_group_association
+    group_ids = [group.id for group in groups]
+    counts = dict(
+        db.query(assoc.c.document_group_id, func.count())
+        .filter(assoc.c.document_group_id.in_(group_ids))
+        .group_by(assoc.c.document_group_id)
+        .all()
+    ) if group_ids else {}
+
     # Convert to lightweight summaries
     group_summaries = []
     for group in groups:
-        # Count documents efficiently without loading their data
-        document_count = db.query(models.document_group_association).filter_by(
-            document_group_id=group.id
-        ).count()
-        
         group_summary = schemas.DocumentGroupSummary(
             id=group.id,
             name=group.name,
             description=group.description,
-            document_count=document_count,
+            document_count=counts.get(group.id, 0),
             created_at=group.created_at,
             updated_at=group.updated_at
         )
@@ -802,7 +816,7 @@ async def delete_document(
 
 # Bulk operations endpoints
 @router.post("/documents/bulk-delete", status_code=204)
-async def bulk_delete_documents(
+def bulk_delete_documents(
     document_ids: List[str],
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -844,7 +858,7 @@ async def bulk_delete_documents(
     return
 
 @router.post("/document-groups/{group_id}/bulk-add-documents")
-async def bulk_add_documents_to_group(
+def bulk_add_documents_to_group(
     group_id: str,
     document_ids: List[str],
     db: Session = Depends(get_db),
@@ -889,7 +903,7 @@ async def bulk_add_documents_to_group(
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/document-groups/{group_id}/bulk-remove-documents")
-async def bulk_remove_documents_from_group(
+def bulk_remove_documents_from_group(
     group_id: str,
     document_ids: List[str],
     db: Session = Depends(get_db),
@@ -920,7 +934,7 @@ async def bulk_remove_documents_from_group(
 
 # Document Metadata and Content endpoints
 @router.put("/documents/{doc_id}/metadata", response_model=schemas.Document)
-async def update_document_metadata(
+def update_document_metadata(
     doc_id: str,
     metadata_update: schemas.DocumentMetadataUpdate,
     db: Session = Depends(get_db),
@@ -1002,7 +1016,7 @@ async def update_document_metadata(
         }
         
         # Send websocket update for real-time UI updates
-        await send_document_update(str(current_user.id), {
+        from_thread.run(send_document_update, str(current_user.id), {
             "type": "metadata_updated",
             "doc_id": doc_id,
             "status": "metadata_updated",
@@ -1016,7 +1030,7 @@ async def update_document_metadata(
         raise HTTPException(status_code=500, detail="Failed to update document metadata")
 
 @router.get("/documents/{doc_id}/view", response_model=schemas.DocumentViewResponse)
-async def view_document_content(
+def view_document_content(
     doc_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -1038,14 +1052,14 @@ async def view_document_content(
         if isinstance(authors, str):
             try:
                 authors = json.loads(authors)
-            except:
+            except Exception:
                 authors = [authors]
         
         keywords = metadata.get('keywords', [])
         if isinstance(keywords, str):
             try:
                 keywords = json.loads(keywords)
-            except:
+            except Exception:
                 keywords = [keywords]
         
         # Try to read the markdown content from file
@@ -1091,7 +1105,7 @@ async def view_document_content(
         raise HTTPException(status_code=500, detail="Failed to retrieve document content")
 
 @router.post("/documents/{doc_id}/cancel", status_code=200)
-async def cancel_document_processing(
+def cancel_document_processing(
     doc_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -1116,7 +1130,7 @@ async def cancel_document_processing(
             raise HTTPException(status_code=404, detail="Document not found or cannot be cancelled")
         
         # Send cancellation update via WebSocket
-        await send_document_update(str(current_user.id), {
+        from_thread.run(send_document_update, str(current_user.id), {
             "type": "document_progress",
             "doc_id": doc_id,
             "document_id": doc_id,
@@ -1133,7 +1147,7 @@ async def cancel_document_processing(
         raise HTTPException(status_code=500, detail="Failed to cancel document processing")
 
 @router.post("/documents/bulk-reprocess", response_model=schemas.BulkOperationResponse)
-async def bulk_reprocess_documents(
+def bulk_reprocess_documents(
     request: schemas.BulkDocumentRequest,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -1165,7 +1179,7 @@ async def bulk_reprocess_documents(
                 db.commit()
                 
                 # Send update via WebSocket
-                await send_document_update(str(current_user.id), {
+                from_thread.run(send_document_update, str(current_user.id), {
                     "type": "document_reprocess_started",
                     "doc_id": doc_id,
                     "status": "pending",
@@ -1192,7 +1206,7 @@ async def bulk_reprocess_documents(
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/documents/bulk-reembed", response_model=schemas.BulkOperationResponse)  
-async def bulk_reembed_documents(
+def bulk_reembed_documents(
     request: schemas.BulkDocumentRequest,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user_from_cookie)
@@ -1236,7 +1250,7 @@ async def bulk_reembed_documents(
                 db.commit()
                 
                 # Send update via WebSocket
-                await send_document_update(str(current_user.id), {
+                from_thread.run(send_document_update, str(current_user.id), {
                     "type": "document_reembed_started",
                     "doc_id": doc_id,
                     "status": "pending",

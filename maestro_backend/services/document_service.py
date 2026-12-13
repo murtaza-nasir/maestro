@@ -15,6 +15,7 @@ The V2 implementation provides:
 from services.document_service_v2 import UnifiedDocumentService
 from database.database import get_db
 from typing import List, Dict
+import asyncio
 import re
 import logging
 from sqlalchemy import text
@@ -78,11 +79,14 @@ class LazyDocumentService:
     async def get_document_filename_mapping(self, document_codes: List[str]) -> Dict[str, str]:
         """
         Map document codes (UUIDs or 8-char prefixes) to filenames.
-        Queries PostgreSQL documents table for the mappings.
+        Queries PostgreSQL documents table for the mappings (in a worker thread,
+        so the event loop is not blocked by the synchronous session).
         """
         if not document_codes:
             return {}
-        
+        return await asyncio.to_thread(self._get_document_filename_mapping_sync, list(document_codes))
+
+    def _get_document_filename_mapping_sync(self, document_codes: List[str]) -> Dict[str, str]:
         try:
             db = next(get_db())
             
@@ -150,7 +154,28 @@ class LazyDocumentService:
         
         # Get filename mappings
         code_to_filename = await self.get_document_filename_mapping(document_codes)
-        
+        return self._replace_codes_with_mapping(text, code_to_filename)
+
+    async def replace_document_codes_in_texts(self, texts: List[str]) -> List[str]:
+        """
+        Batch version of replace_document_codes_in_text: one database lookup for all texts.
+        """
+        codes_per_text = [self.extract_document_codes_from_text(t) if t else [] for t in texts]
+        all_codes = sorted({code for codes in codes_per_text for code in codes})
+        if not all_codes:
+            return list(texts)
+        code_to_filename = await self.get_document_filename_mapping(all_codes)
+        results = []
+        for text, codes in zip(texts, codes_per_text):
+            if not codes:
+                results.append(text)
+            else:
+                results.append(self._replace_codes_with_mapping(
+                    text, {code: code_to_filename.get(code, code) for code in codes}))
+        return results
+
+    def _replace_codes_with_mapping(self, text: str, code_to_filename: Dict[str, str]) -> str:
+        """Replace document codes in text using an already-fetched code -> filename mapping."""
         # Replace codes in the text
         result_text = text
         

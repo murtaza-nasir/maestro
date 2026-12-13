@@ -56,7 +56,7 @@ class ConnectionManager:
             for websocket in self.active_connections[user_id]:
                 try:
                     await websocket.send_text(message)
-                except:
+                except Exception:
                     disconnected.append(websocket)
             
             # Remove disconnected websockets
@@ -136,8 +136,9 @@ async def websocket_document_updates(websocket: WebSocket, user_id: str):
             try:
                 # Wait for messages from client (like ping/pong)
                 data = await websocket.receive_text()
+                await websocket_manager.handle_ping(connection_id)
                 message = json.loads(data)
-                
+
                 if message.get("type") == "ping":
                     await websocket.send_text(json.dumps({
                         "type": "pong",
@@ -572,6 +573,7 @@ async def websocket_writing_updates(websocket: WebSocket, session_id: str):
                 # Non-blocking receive with timeout
                 try:
                     data = await asyncio.wait_for(websocket.receive_text(), timeout=1.0)
+                    await websocket_manager.handle_ping(connection_id)
                     message = json.loads(data)
                     
                     if message.get("type") == "ping":
