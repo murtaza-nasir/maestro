@@ -2,17 +2,43 @@ from fastapi import APIRouter, Depends, HTTPException, status, Response, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from datetime import timedelta
+import logging
 
 from database import crud
 from database.database import get_db
-from auth import security
+from auth import security, rate_limit
 from auth.dependencies import get_current_user_from_cookie, get_current_user_with_csrf
 from api import schemas
 
+logger = logging.getLogger(__name__)
+
+# Fail fast at API startup if JWT_SECRET_KEY is missing or a known placeholder.
+security.ensure_secret_key_configured()
+
 router = APIRouter()
 
+
+def _raise_rate_limited(retry_after: int, what: str):
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=f"Too many {what}. Please try again in {retry_after} seconds.",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _ensure_password_strength(password: str):
+    problem = security.password_problem(password)
+    if problem:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=problem)
+
 @router.post("/register", response_model=schemas.User)
-def register_user(user: schemas.UserCreate, db: Session = Depends(get_db)):
+def register_user(user: schemas.UserCreate, request: Request, db: Session = Depends(get_db)):
+    ip = rate_limit.client_ip(request)
+    retry_after = rate_limit.register_attempts_by_ip.retry_after(ip)
+    if retry_after:
+        _raise_rate_limited(retry_after, "registration attempts")
+    rate_limit.register_attempts_by_ip.hit(ip)
+
     registration_enabled_setting = crud.get_system_setting(db, key="registration_enabled")
     if registration_enabled_setting and registration_enabled_setting.value is False:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User registration is disabled")
@@ -20,6 +46,7 @@ def register_user(user: schemas.UserCreate, db: Session = Depends(get_db)):
     db_user = crud.get_user_by_username(db, username=user.username)
     if db_user:
         raise HTTPException(status_code=400, detail="Username already registered")
+    _ensure_password_strength(user.password)
     return crud.create_user(db=db, user=user)
 
 @router.post("/login")
@@ -29,12 +56,35 @@ def login_for_access_token(
     form_data: OAuth2PasswordRequestForm = Depends(), 
     db: Session = Depends(get_db)
 ):
+    ip = rate_limit.client_ip(request)
+    user_key = f"{ip}|{(form_data.username or '').lower()}"
+    retry_after = max(
+        rate_limit.login_failures_by_user.retry_after(user_key),
+        rate_limit.login_failures_by_ip.retry_after(ip),
+    )
+    if retry_after:
+        _raise_rate_limited(retry_after, "failed login attempts")
+
     user = crud.get_user_by_username(db, username=form_data.username)
     if not user or not security.verify_password(form_data.password, user.hashed_password):
+        rate_limit.login_failures_by_user.hit(user_key)
+        rate_limit.login_failures_by_ip.hit(ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been disabled",
+        )
+    rate_limit.login_failures_by_user.reset(user_key)
+
+    if user.is_admin and security.is_default_admin_password(form_data.password):
+        logger.warning(
+            "SECURITY WARNING: admin user '%s' logged in with a well-known default password. "
+            "Change it now (Settings > Profile) and set ADMIN_PASSWORD in .env.", user.username
         )
     
     # Check if remember_me is requested (passed as a form field)
@@ -141,6 +191,8 @@ def change_password(
             detail="Current password is incorrect"
         )
     
+    _ensure_password_strength(password_data.new_password)
+
     # Update password
     crud.update_user_password(db, user_id=current_user.id, new_password=password_data.new_password)
     
