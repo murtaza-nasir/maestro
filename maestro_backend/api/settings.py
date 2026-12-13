@@ -1,6 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from sqlalchemy.orm import Session
 from typing import Dict, Any, Optional
+import copy
+import json
+import re
 import httpx
 from urllib.parse import urljoin
 
@@ -9,8 +12,165 @@ from database.database import get_db
 from auth.dependencies import get_current_user_from_cookie
 from api import schemas
 from database.models import User
+from utils.url_guard import validate_outbound_url, UnsafeURLError, POLICY_PRIVATE_OK
 
 router = APIRouter()
+
+# --- Secret masking -------------------------------------------------------------------------
+# API keys are never sent back to the browser in full. GET returns "••••" + the last 4
+# characters; on save, a value that still starts with the mask means "unchanged" and is
+# replaced by the stored key (also when the UI copies a masked key into another field).
+
+API_KEY_MASK = "••••"  # "••••"
+_SEARCH_KEY_FIELDS = ("tavily_api_key", "linkup_api_key", "jina_api_key")
+
+
+def mask_api_key(value):
+    if not value or not isinstance(value, str):
+        return value
+    return API_KEY_MASK + (value[-4:] if len(value) >= 12 else "")
+
+
+def is_masked_api_key(value) -> bool:
+    return isinstance(value, str) and value.startswith(API_KEY_MASK)
+
+
+def _iter_api_key_fields(settings: Dict[str, Any]):
+    """Yield (container, field, path) for every API-key field in a settings dict."""
+    if not isinstance(settings, dict):
+        return
+    ai = settings.get("ai_endpoints") or {}
+    if isinstance(ai, dict):
+        for group in ("providers", "advanced_models"):
+            for name, cfg in (ai.get(group) or {}).items():
+                if isinstance(cfg, dict) and "api_key" in cfg:
+                    yield cfg, "api_key", ("ai_endpoints", group, name, "api_key")
+    search = settings.get("search") or {}
+    if isinstance(search, dict):
+        for field in _SEARCH_KEY_FIELDS:
+            if field in search:
+                yield search, field, ("search", field)
+
+
+def _get_path(data, path):
+    for part in path:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(part)
+    return data
+
+
+def _stored_keys_by_mask(stored_settings) -> Dict[str, str]:
+    by_mask = {}
+    for container, field, _ in _iter_api_key_fields(stored_settings or {}):
+        value = container.get(field)
+        if value and isinstance(value, str) and not is_masked_api_key(value):
+            by_mask.setdefault(mask_api_key(value), value)
+    return by_mask
+
+
+def mask_settings_secrets(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a deep copy of ``settings`` with every API key masked."""
+    masked = copy.deepcopy(settings or {})
+    for container, field, _ in _iter_api_key_fields(masked):
+        container[field] = mask_api_key(container.get(field))
+    return masked
+
+
+def restore_masked_secrets(new_settings: Dict[str, Any], stored_settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Replace masked API keys in ``new_settings`` (in place) with the stored real values."""
+    stored_settings = stored_settings or {}
+    by_mask = _stored_keys_by_mask(stored_settings)
+    for container, field, path in _iter_api_key_fields(new_settings):
+        value = container.get(field)
+        if not is_masked_api_key(value):
+            continue
+        same_path = _get_path(stored_settings, path)
+        if same_path and mask_api_key(same_path) == value:
+            container[field] = same_path
+        elif value in by_mask:
+            container[field] = by_mask[value]
+        else:
+            container[field] = same_path or None
+    return new_settings
+
+
+def resolve_api_key(api_key: Optional[str], provider: Optional[str], stored_settings) -> Optional[str]:
+    """Turn a masked key sent back by the UI into the stored key (for test-connection / models)."""
+    if not is_masked_api_key(api_key):
+        return api_key
+    stored_settings = stored_settings or {}
+    provider_key = _get_path(stored_settings, ("ai_endpoints", "providers", provider or "", "api_key"))
+    if provider_key and mask_api_key(provider_key) == api_key:
+        return provider_key
+    by_mask = _stored_keys_by_mask(stored_settings)
+    if api_key in by_mask:
+        return by_mask[api_key]
+    raise HTTPException(status_code=400, detail="The saved API key could not be found. Please re-enter it.")
+
+
+# --- Outbound URL checks ------------------------------------------------------------------
+
+def _check_outbound_url(url: str, allow_unresolvable: bool = False) -> None:
+    """
+    Reject URLs pointing at link-local/metadata addresses or Maestro's own containers.
+    Private/LAN and localhost targets stay allowed (local LLMs, SearXNG).
+    """
+    try:
+        validate_outbound_url(url, POLICY_PRIVATE_OK)
+    except UnsafeURLError as e:
+        if allow_unresolvable and str(e).startswith("Could not resolve host"):
+            # Saving settings for a host this server cannot resolve right now (offline install,
+            # provider not in use) is harmless; the URL is checked again before every fetch.
+            return
+        raise HTTPException(status_code=400, detail=f"URL not allowed: {e}")
+
+
+def _validate_settings_urls(settings_dict: Dict[str, Any]) -> None:
+    ai = settings_dict.get("ai_endpoints") or {}
+    urls = []
+    for group in ("providers", "advanced_models"):
+        for cfg in (ai.get(group) or {}).values():
+            if isinstance(cfg, dict) and cfg.get("base_url"):
+                urls.append(normalize_base_url(cfg["base_url"]))
+    search = settings_dict.get("search") or {}
+    if isinstance(search, dict) and search.get("searxng_base_url"):
+        urls.append(normalize_base_url(search["searxng_base_url"]))
+    for url in urls:
+        _check_outbound_url(url, allow_unresolvable=True)
+
+
+_TAG_RE = re.compile(r"<[^>]*>")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _summarize_upstream_error(response: httpx.Response, limit: int = 200) -> str:
+    """Short, plain-text summary of an upstream error body (no raw HTML, truncated)."""
+    text = ""
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                text = str(err.get("message") or "")
+            elif err:
+                text = str(err)
+            text = text or str(data.get("message") or data.get("detail") or "")
+    except (ValueError, json.JSONDecodeError):
+        body = response.text or ""
+        if not body.lstrip().startswith("<"):
+            text = body
+    text = _CTRL_RE.sub(" ", _TAG_RE.sub("", text))
+    text = " ".join(text.split())
+    return text[:limit] + ("..." if len(text) > limit else "")
+
+
+def _upstream_http_error(prefix: str, response: httpx.Response) -> HTTPException:
+    code = response.status_code
+    summary = _summarize_upstream_error(response)
+    detail = f"{prefix}: the endpoint returned HTTP {code}" + (f" ({summary})" if summary else "")
+    # Pass client errors through (the UI shows e.g. 401 as "bad API key"); anything else is a bad gateway
+    return HTTPException(status_code=code if 400 <= code < 500 else 502, detail=detail)
 
 def normalize_base_url(url: str) -> str:
     """Normalize a base URL by adding http:// if missing and ensuring trailing slash."""
@@ -39,8 +199,9 @@ class SettingsUpdate(schemas.BaseModel):
 
 @router.get("/me/settings", response_model=schemas.GlobalUserSettings)
 def get_user_settings(current_user: User = Depends(get_current_user_from_cookie)):
-    """Get current user's settings"""
-    settings_data = current_user.settings or {}
+    """Get current user's settings (API keys are masked)"""
+    # Work on a copy: the migration below must not mutate the ORM object's JSON in place
+    settings_data = copy.deepcopy(current_user.settings or {})
     ai_endpoints_data = settings_data.get("ai_endpoints", {})
     
     # Migration logic: Convert old format to new unified format
@@ -152,9 +313,10 @@ def get_user_settings(current_user: User = Depends(get_current_user_from_cookie)
             }
         }
     
+    masked = mask_settings_secrets({"ai_endpoints": ai_endpoints_data, "search": settings_data.get("search")})
     return schemas.GlobalUserSettings(
-        ai_endpoints=ai_endpoints_data,
-        search=settings_data.get("search"),
+        ai_endpoints=masked["ai_endpoints"],
+        search=masked["search"],
         web_fetch=settings_data.get("web_fetch"),
         research_parameters=settings_data.get("research_parameters"),
         writing_settings=settings_data.get("writing_settings"),
@@ -175,6 +337,11 @@ def update_user_settings(
     
     # Separate appearance settings from other settings
     appearance_settings = settings_dict.pop("appearance", None)
+
+    # Masked API keys coming back from the UI mean "keep the stored key"
+    restore_masked_secrets(settings_dict, current_user.settings or {})
+    # Reject endpoint URLs that point at metadata services or Maestro's own containers
+    _validate_settings_urls(settings_dict)
     
     # Update the main settings JSON blob
     if settings_dict:
@@ -227,7 +394,7 @@ async def test_ai_connection(
     """Test AI endpoint connection"""
     try:
         provider = connection_config.get("provider", "openrouter")
-        api_key = connection_config.get("api_key")
+        api_key = resolve_api_key(connection_config.get("api_key"), provider, current_user.settings)
         base_url = connection_config.get("base_url", "https://openrouter.ai/api/v1/")
         
         # Normalize base URL
@@ -251,23 +418,28 @@ async def test_ai_connection(
             headers["Authorization"] = f"Bearer {api_key}"
         
         # Test connection - use urljoin to properly handle path concatenation
-        async with httpx.AsyncClient() as client:
+        models_url = urljoin(base_url, "models")
+        _check_outbound_url(models_url)
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             response = await client.get(
-                urljoin(base_url, "models"),
+                models_url,
                 headers=headers
             )
-            response.raise_for_status()
+            if not response.is_success:
+                raise _upstream_http_error("Connection failed", response)
             return {"success": True, "message": "Connection successful"}
             
-    except httpx.HTTPStatusError as e:
+    except HTTPException:
+        raise
+    except httpx.HTTPError as e:
         raise HTTPException(
-            status_code=e.response.status_code,
-            detail=f"Connection failed: {e.response.text}"
+            status_code=502,
+            detail=f"Connection test failed: could not reach the endpoint ({type(e).__name__})"
         )
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Connection test failed: {str(e)}"
+            detail=f"Connection test failed: {str(e)[:200]}"
         )
 
 @router.get("/me/settings/models")
@@ -325,7 +497,7 @@ async def get_available_models(
         
         # Override with query parameters if provided (for draft settings)
         if api_key:
-            provider_config["api_key"] = api_key
+            provider_config["api_key"] = resolve_api_key(api_key, target_provider, settings)
         if base_url:
             provider_config["base_url"] = normalize_base_url(base_url)
         
@@ -364,12 +536,15 @@ async def get_available_models(
         if final_api_key:
             headers["Authorization"] = f"Bearer {final_api_key}"
         
-        async with httpx.AsyncClient() as client:
+        models_url = urljoin(final_base_url, "models")
+        _check_outbound_url(models_url)
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             response = await client.get(
-                urljoin(final_base_url, "models"),
+                models_url,
                 headers=headers
             )
-            response.raise_for_status()
+            if not response.is_success:
+                raise _upstream_http_error("Failed to fetch models", response)
             models_data = response.json()
             
             # Extract model names
@@ -380,13 +555,15 @@ async def get_available_models(
             
             return {"provider": target_provider, "models": model_names}
             
-    except httpx.HTTPStatusError as e:
+    except HTTPException:
+        raise
+    except httpx.HTTPError as e:
         raise HTTPException(
-            status_code=e.response.status_code,
-            detail=f"Failed to fetch models: {e.response.text}"
+            status_code=502,
+            detail=f"Failed to fetch models: could not reach the endpoint ({type(e).__name__})"
         )
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch models: {str(e)}"
+            detail=f"Failed to fetch models: {str(e)[:200]}"
         )
