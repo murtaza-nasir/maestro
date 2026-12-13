@@ -10,6 +10,7 @@ from api import schemas
 from auth.dependencies import get_current_user_from_cookie
 from database.database import get_db
 from services.document_service_v2 import UnifiedDocumentService
+from utils.upload_safety import prepare_upload
 import json
 from api.websockets import send_document_update
 import logging
@@ -146,6 +147,8 @@ async def upload_document(
     """
     Upload a new document to user's general documents (no group).
     """
+    # Basename-only filename (it is used in the on-disk path) and MAX_UPLOAD_SIZE_MB limit (413)
+    prepare_upload(file)
     # Check for supported file formats
     filename_lower = file.filename.lower()
     supported_extensions = ['.pdf', '.docx', '.doc', '.md', '.markdown']
@@ -267,6 +270,8 @@ async def upload_document_to_group(
     """
     Upload a new document and add it to a group.
     """
+    # Basename-only filename (it is used in the on-disk path) and MAX_UPLOAD_SIZE_MB limit (413)
+    prepare_upload(file)
     # Check for supported file formats
     filename_lower = file.filename.lower()
     supported_extensions = ['.pdf', '.docx', '.doc', '.md', '.markdown']
