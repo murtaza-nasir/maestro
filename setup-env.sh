@@ -236,7 +236,10 @@ if [ "$admin_pass_generated" = "true" ]; then
 fi
 
 # Timezone
-read -p "Timezone (default: America/Chicago): " timezone
+# (--auto must not prompt: with no terminal, read hits EOF and set -e aborts the script)
+if [ "$AUTO" != "true" ]; then
+    read -p "Timezone (default: America/Chicago): " timezone
+fi
 timezone=${timezone:-America/Chicago}
 sed "${SED_INPLACE[@]}" "s|TZ=America/Chicago|TZ=$timezone|" .env
 sed "${SED_INPLACE[@]}" "s|VITE_SERVER_TIMEZONE=America/Chicago|VITE_SERVER_TIMEZONE=$timezone|" .env
